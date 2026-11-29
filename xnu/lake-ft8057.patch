@@ -1,9 +1,9 @@
 diff --git a/xnu/files/bsd/dev/redwood_ft8057.c b/xnu/files/bsd/dev/redwood_ft8057.c
 new file mode 100644
-index 0000000..a034d1c
+index 0000000..f42c729
 --- /dev/null
 +++ b/xnu/files/bsd/dev/redwood_ft8057.c
-@@ -0,0 +1,541 @@
+@@ -0,0 +1,533 @@
 +/*
 + * The POCO C75 4G / Redmi 14C (lake) touch screen: a FocalTech FT8057M on SPI0 (0x1100a000),
 + * chip select 0, reset on GPIO92, interrupt on GPIO1 (EINT1, low while a report waits). Only with
@@ -84,6 +84,7 @@ index 0000000..a034d1c
 +#define SPI_RX_DATA         0x14
 +#define SPI_CMD             0x18
 +#define SPI_STATUS0         0x1c
++#define SPI_STATUS1         0x20
 +#define SPI_PAD_SEL         0x24
 +#define SPI_CFG2            0x28
 +
@@ -208,24 +209,24 @@ index 0000000..a034d1c
 +static int
 +spi_xfer(const uint8_t *tx, uint8_t *rx, uint32_t len)
 +{
-+	static uint32_t xfers;          /* the first two transfers say where this stops */
-+	bool trace;
++	static uint32_t xfers;          /* the first two transfers say what the bus does */
++	bool trace = xfers < 2;
 +
 +	if (len == 0 || len > SPI_FIFO_BYTES) {
 +		return 0;
 +	}
-+	trace = xfers < 2;
 +	if (trace) {
 +		xfers++;
-+		printf("ft8057: xfer of %u bytes, step 1: CMD %#x\n", len, rd(spi, SPI_CMD));
 +	}
++	/*
++	 * The controller is set up again for every transfer: the last one leaves its FIFO and its
++	 * command (act, the mode bits) behind, and the loader's probe found this out on 26 November
++	 * -- with one setup for the first transfer only, every read came back as the same bytes.
++	 */
++	spi_setup();
 +	wr(spi, SPI_CMD, SPI_CMD_TXMSBF | SPI_CMD_RXMSBF);
 +	wr(spi, SPI_CFG1, ((len - 1) << SPI_CFG1_PACKET_LEN_SHIFT) |
 +	    (0 << SPI_CFG1_PACKET_LOOP_SHIFT) | ((SPI_TICKS - 1) << SPI_CFG1_CS_IDLE_SHIFT));
-+	if (trace) {
-+		printf("ft8057: step 2: CMD %#x CFG1 %#x\n", rd(spi, SPI_CMD),
-+		    rd(spi, SPI_CFG1));
-+	}
 +
 +	for (uint32_t i = 0; i < len; i += 4) {
 +		uint32_t word = 0;
@@ -235,44 +236,35 @@ index 0000000..a034d1c
 +		}
 +		wr(spi, SPI_TX_DATA, word);
 +	}
-+	if (trace) {
-+		printf("ft8057: step 3: the FIFO holds the bytes, CMD %#x\n", rd(spi, SPI_CMD));
-+	}
 +	wr(spi, SPI_CMD, rd(spi, SPI_CMD) | SPI_CMD_ACT);
-+	if (trace) {
-+		printf("ft8057: step 4: act asked for, CMD %#x STATUS0 %#x\n", rd(spi, SPI_CMD),
-+		    rd(spi, SPI_STATUS0));
-+	}
 +
-+	{
-+		uint64_t ten_ms, deadline;
-+		uint32_t spin = 0;
++	/*
++	 * Wait by the clock, not by the status register: bit 0 of STATUS0 is the controller's *busy*
++	 * flag (set while a transfer runs, cleared when it is done), so polling for it to be set
++	 * returns at once and the receive FIFO then hands back whatever the last transfer left.
++	 * Ten bytes at 3.4 MHz take under 30 us; forty microseconds a byte is the loader's margin.
++	 */
++	delay(20 + 40 * len);
 +
-+		nanoseconds_to_absolutetime(10ULL * 1000 * 1000, &ten_ms);
-+		deadline = mach_absolute_time() + ten_ms;
-+
++	if (rd(spi, SPI_CMD) & SPI_CMD_ACT) {
 +		/*
-+		 * The time limit alone is not a limit here: a read of a register whose module clock is
-+		 * gated does not return at all, and the thread then waits on the bus for ever (the
-+		 * 29 November run: "the bus is set up" and then nothing, while every other core went on
-+		 * printing). The spin count bounds the wait whatever the clock does, and the first few
-+		 * iterations say what the registers look like.
++		 * The state machine never ran -- the functional clock is off, and the command register
++		 * keeps act set. Reading the receive FIFO here is what ended the 29 November run's
++		 * thread without a word: an empty FIFO is not a read that returns, and the thread waited
++		 * on the bus for ever. So: count it, say it once, and leave the FIFO alone.
 +		 */
-+		while ((rd(spi, SPI_CMD) & SPI_CMD_ACT) ||
-+		    (rd(spi, SPI_STATUS0) & SPI_STATUS0_BUSY)) {
-+			if (trace && spin < 3) {
-+				printf("ft8057: waiting: CMD %#x STATUS0 %#x (spin %u)\n",
-+				    rd(spi, SPI_CMD), rd(spi, SPI_STATUS0), spin);
-+			}
-+			if (mach_absolute_time() >= deadline || ++spin > 200000) {
-+				touch_stalls++;
-+				touch_failed = "the SPI controller never started (act set)";
-+				printf("ft8057: the transfer did not finish: CMD %#x STATUS0 %#x "
-+				    "after %u spins\n", rd(spi, SPI_CMD), rd(spi, SPI_STATUS0), spin);
-+				wr(spi, SPI_CMD, SPI_CMD_RST);
-+				return 0;
-+			}
++		touch_stalls++;
++		touch_failed = "the SPI controller does not run (act stays set): its clock is off";
++		if (touch_stalls <= 3) {
++			printf("ft8057: the transfer did not run: CMD %#x STATUS0 %#x CFG2 %#x\n",
++			    rd(spi, SPI_CMD), rd(spi, SPI_STATUS0), rd(spi, SPI_CFG2));
 +		}
++		wr(spi, SPI_CMD, SPI_CMD_RST);
++		return 0;
++	}
++	(void)rd(spi, SPI_STATUS1);     /* this one clears by a read; STATUS0 is read-only */
++	if (trace) {
++		printf("ft8057: a transfer of %u bytes ran, STATUS1 %#x\n", len, rd(spi, SPI_STATUS1));
 +	}
 +	for (uint32_t i = 0; i < len; i += 4) {
 +		uint32_t word = rd(spi, SPI_RX_DATA);
