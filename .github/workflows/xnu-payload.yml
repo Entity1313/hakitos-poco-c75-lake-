@@ -33,6 +33,9 @@ jobs:
     timeout-minutes: 120
 
     steps:
+      - name: This repository (for xnu/lake-ft8057.patch)
+        uses: actions/checkout@v4
+
       - name: Clone the shared kernel tree (branch mtk)
         run: |
           set -e
@@ -43,6 +46,17 @@ jobs:
           # xnu's and theos' scripts do not survive "Проект по умолчанию"
           test -f "$RUNNER_TEMP/hakios/xnu/redwood.patch" || { echo "::error::no xnu/redwood.patch in the tree"; exit 1; }
           test -d "$RUNNER_TEMP/hakios/xnu/files" || { echo "::error::no xnu/files in the tree"; exit 1; }
+
+      - name: The lake touch driver (this repository's overlay on the shared tree)
+        # bsd/dev/redwood_ft8057.c, its line in bsd/conf/files, and the call from
+        # bsd/dev/redwood_input.c. The patch is the difference between the shared tree and what
+        # this phone needs; it is applied before xnu/apply.sh, which then copies files/ into the
+        # XNU source and applies redwood.patch to it.
+        run: |
+          set -e
+          git -C "$RUNNER_TEMP/hakios" apply --check "$GITHUB_WORKSPACE/xnu/lake-ft8057.patch"
+          git -C "$RUNNER_TEMP/hakios" apply "$GITHUB_WORKSPACE/xnu/lake-ft8057.patch"
+          grep -n 'redwood_ft8057.c' "$RUNNER_TEMP/hakios/xnu/redwood.patch" | head -2
 
       - name: What the kernel build needs from Homebrew
         # bison and autoconf are what macOS does not ship (its bison is 2.3); flex, m4, perl
