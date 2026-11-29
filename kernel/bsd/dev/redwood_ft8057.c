@@ -202,12 +202,24 @@ spi_setup(void)
 static int
 spi_xfer(const uint8_t *tx, uint8_t *rx, uint32_t len)
 {
+	static uint32_t xfers;          /* the first two transfers say where this stops */
+	bool trace;
+
 	if (len == 0 || len > SPI_FIFO_BYTES) {
 		return 0;
+	}
+	trace = xfers < 2;
+	if (trace) {
+		xfers++;
+		printf("ft8057: xfer of %u bytes, step 1: CMD %#x\n", len, rd(spi, SPI_CMD));
 	}
 	wr(spi, SPI_CMD, SPI_CMD_TXMSBF | SPI_CMD_RXMSBF);
 	wr(spi, SPI_CFG1, ((len - 1) << SPI_CFG1_PACKET_LEN_SHIFT) |
 	    (0 << SPI_CFG1_PACKET_LOOP_SHIFT) | ((SPI_TICKS - 1) << SPI_CFG1_CS_IDLE_SHIFT));
+	if (trace) {
+		printf("ft8057: step 2: CMD %#x CFG1 %#x\n", rd(spi, SPI_CMD),
+		    rd(spi, SPI_CFG1));
+	}
 
 	for (uint32_t i = 0; i < len; i += 4) {
 		uint32_t word = 0;
@@ -217,7 +229,14 @@ spi_xfer(const uint8_t *tx, uint8_t *rx, uint32_t len)
 		}
 		wr(spi, SPI_TX_DATA, word);
 	}
+	if (trace) {
+		printf("ft8057: step 3: the FIFO holds the bytes, CMD %#x\n", rd(spi, SPI_CMD));
+	}
 	wr(spi, SPI_CMD, rd(spi, SPI_CMD) | SPI_CMD_ACT);
+	if (trace) {
+		printf("ft8057: step 4: act asked for, CMD %#x STATUS0 %#x\n", rd(spi, SPI_CMD),
+		    rd(spi, SPI_STATUS0));
+	}
 
 	{
 		uint64_t ten_ms, deadline;
@@ -235,7 +254,7 @@ spi_xfer(const uint8_t *tx, uint8_t *rx, uint32_t len)
 		 */
 		while ((rd(spi, SPI_CMD) & SPI_CMD_ACT) ||
 		    (rd(spi, SPI_STATUS0) & SPI_STATUS0_BUSY)) {
-			if (spin < 3) {
+			if (trace && spin < 3) {
 				printf("ft8057: waiting: CMD %#x STATUS0 %#x (spin %u)\n",
 				    rd(spi, SPI_CMD), rd(spi, SPI_STATUS0), spin);
 			}
