@@ -1,9 +1,9 @@
 diff --git a/xnu/files/bsd/dev/redwood_ft8057.c b/xnu/files/bsd/dev/redwood_ft8057.c
 new file mode 100644
-index 0000000..d006351
+index 0000000..ab7358e
 --- /dev/null
 +++ b/xnu/files/bsd/dev/redwood_ft8057.c
-@@ -0,0 +1,496 @@
+@@ -0,0 +1,501 @@
 +/*
 + * The POCO C75 4G / Redmi 14C (lake) touch screen: a FocalTech FT8057M on SPI0 (0x1100a000),
 + * chip select 0, reset on GPIO92, interrupt on GPIO1 (EINT1, low while a report waits). Only with
@@ -416,12 +416,16 @@ index 0000000..d006351
 +	if (poll_us < 250 || poll_us > 100000) {
 +		poll_us = 8000;
 +	}
++	printf("ft8057: thread running, a report check every %u us\n", poll_us);
 +
 +	spi = ml_io_map(TOUCH_SPI_PHYS, TOUCH_SPI_SIZE);
 +	gpio = ml_io_map(GPIO_PHYS, GPIO_SIZE);
++	printf("ft8057: spi mapped at %#llx, gpio at %#llx\n", (unsigned long long)spi,
++	    (unsigned long long)gpio);
 +	pin_mode_gpio(PIN_IRQ);
 +	pin_input(PIN_IRQ);
 +	spi_setup();
++	printf("ft8057: the bus is set up, the chip's ID is the next read\n");
 +
 +	/*
 +	 * The reset is deliberately not touched: the application lives in the chip's SRAM, and
@@ -494,6 +498,7 @@ index 0000000..d006351
 +	if (!PE_parse_boot_argn("touchscreen", &which, sizeof(which)) || which != 3) {
 +		return;
 +	}
++	printf("ft8057: touchscreen=3, starting the reader thread\n");
 +	if (kernel_thread_start(ft_thread, NULL, &thread) == KERN_SUCCESS) {
 +		thread_deallocate(thread);
 +	} else {

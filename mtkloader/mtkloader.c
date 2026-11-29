@@ -109,9 +109,22 @@ static const uint8_t core_order[8] = { 0, 7, 6, 1, 2, 3, 4, 5 };
 #ifndef TOUCH_PROBE
 #define TOUCH_PROBE         0
 #endif
-#if TOUCH_PROBE && !TOUCH_NEEDS_FIRMWARE
-#error "TOUCH_PROBE speaks the TD4160's TCM protocol; the FT8057M has no TCM firmware path"
+#if TOUCH_PROBE
+#include "ft8057fw.h"           /* only the probe downloads it; the release loader leaves it out */
 #endif
+/*
+ * 1: use the touch firmware Android left running instead of resetting the chip and downloading
+ * it again. The FT8057M keeps its application in SRAM, and a reboot that does not cut the touch
+ * rail leaves it there -- the normal way into XNU here is a warm reboot from Android.
+ */
+#ifndef TOUCH_NO_RESET
+#define TOUCH_NO_RESET      0
+#endif
+/*
+ * (There is no #error here for the FT8057M: the probe has two halves now -- the TD4160's TCM
+ * ladder for a board whose chip needs firmware, and the FT8057M's register reads for one whose
+ * chip runs from flash. Which one runs is TOUCH_NEEDS_FIRMWARE's, and mtkloader.c picks.)
+ */
 /* 1: wake the GPU and ask it what it is, if Android asked for it (tools/gpu-probe.sh); then Android. */
 #ifndef GPU_PROBE
 #define GPU_PROBE           0
@@ -124,12 +137,33 @@ static const uint8_t core_order[8] = { 0, 7, 6, 1, 2, 3, 4, 5 };
 #ifndef MSDC_TEST
 #define MSDC_TEST           0
 #endif
+/*
+ * 1: just before XNU, print what state LK left the eMMC controller in and make the same
+ * one-block read the kernel's driver is about to make. Diagnostics for lake, whose first read
+ * came back "command" 0x200 (no answer from the card).
+ */
+#ifndef EMMC_PROBE
+#define EMMC_PROBE          0
+#endif
 /* 1: check at EL1 that the timer interrupts arrive at all (diagnostics, leaves GIC state). */
 #ifndef TIMER_PROBE
 #define TIMER_PROBE         0
 #endif
 #ifndef MENU_DEFAULT_XNU
 #define MENU_DEFAULT_XNU    0
+#endif
+/*
+ * 1: log the stages and hand over to Android without bringing anything else up (no touch reset,
+ * no payload parse, no marker). It is the first step after LK: if Android returns, the log in
+ * /sys/fs/pstore/console-ramoops-0 says whether the chain itself works, and every later step is
+ * added back with its own line.
+ */
+#ifndef EARLY_LOG_ONLY
+#define EARLY_LOG_ONLY      0
+#endif
+/* how long the early-log build leaves its last line on the screen before the handover */
+#ifndef EARLY_LOG_PAUSE_MS
+#define EARLY_LOG_PAUSE_MS  8000
 #endif
 /*
  * 1: the kernel's text console on the screen (-v). It is a slow way to run -- scrolling reads
@@ -177,8 +211,20 @@ _Static_assert(KERNEL_PA > DRAM_BASE && KERNEL_PA < XNU_PHYS_BASE,
 _Static_assert(XNU_PHYS_BASE + XNU_MEM_SIZE <= 0x200000000ULL,
     "XNU's window stays inside the 8 GB the MT6768 can address");
 
-/* Run state, kept in DRAM across the watchdog reset (three copies: a bit may flip). */
+/*
+ * Run state, kept in DRAM across the watchdog reset (three copies: a bit may flip).
+ *
+ * The X6826B has a free page at 0x80000000. On lake that address is not known to be free: LK
+ * has loaded Android's Image and its ramdisk before this program runs, and nothing says where
+ * its own buffers end. So the marker goes into the last 4 KB of ramoops' dump area, just below
+ * the console. The kernel reads that record as a crash dump, finds no "====" header and zaps
+ * it; the three copies stay inside the one page either way.
+ */
+#if defined(BOARD_LAKE)
+#define MARKER_PA           (RAMOOPS_CONSOLE - 0x1000ULL)
+#else
 #define MARKER_PA           0x80000000ULL
+#endif
 #define MARK_RUNNING        0x4e52584eu /* "NXRN" */
 #define MARK_DONE           0x4e44584eu /* "NXDN" */
 
@@ -186,6 +232,7 @@ _Static_assert(XNU_PHYS_BASE + XNU_MEM_SIZE <= 0x200000000ULL,
 #define LC_SEGMENT_64       0x19
 #define LC_SYMTAB           0x2
 #define LC_UNIXTHREAD       0x5
+#define LC_MAIN             0x80000028
 #define PAYLOAD_MAGIC       0x50554e58u /* "XNUP" */
 
 struct boot_video {
@@ -282,6 +329,14 @@ struct dt_writer {
 	uint32_t *counts[16];
 	int depth;
 };
+
+/* defined with the watcher, used by chain_android() first: the early log must be in DRAM before
+ * the handover, not in a cache line waiting for someone to write it back */
+static void plog_flush(void);
+
+/* set when save_host_keep() has put the kernel's own lines into pmsg: the loader's log must not
+ * overwrite them afterwards */
+static int pmsg_has_host_keep;
 
 extern char _start[];
 extern char chain_stub[], chain_stub_end[];
@@ -438,18 +493,42 @@ static uint32_t marker_get(void)
 static uint64_t fb_base;
 static uint32_t fb_pitch;
 
-/* LK's layer as OVL0 scans it, if it is where LK said; LK's values otherwise. */
+/* LK's layer as OVL0 scans it. The X6826B's LK framebuffer address is a fallback there; on lake
+ * a guess is worse than no screen at all (see below), so only the register is believed. */
 static void display_find(void)
 {
 	uint32_t addr = rd32(OVL0_BASE + OVL_L0_ADDR);
 	uint32_t pitch = rd32(OVL0_BASE + OVL_L0_PITCH) & 0xffff;
+	int looks_like_a_buffer = (addr & 3) == 0 && pitch >= PANEL_W * 4 && pitch <= 4096;
 
 	fb_base = LK_FB_BASE;
 	fb_pitch = LK_FB_PITCH;
-	if (addr >= LK_FB_BASE && addr < LK_FB_BASE + LK_FB_SIZE && pitch >= PANEL_W * 4 && pitch <= 4096) {
+	if (looks_like_a_buffer && addr >= LK_FB_BASE && addr < LK_FB_BASE + LK_FB_SIZE) {
 		fb_base = addr;
 		fb_pitch = pitch;
 	}
+#if defined(BOARD_LAKE)
+	/*
+	 * LK_FB_BASE is the X6826B's buffer. lake's LK puts the panel's buffer wherever its own
+	 * memory layout says, and if that is not 0x787b0000 the fallback above writes text over
+	 * whatever really sits there — LK's ramdisk being the one that ends a boot in a loop with
+	 * the logo on screen. So on lake the OVL0 address is the only one used, and when it does
+	 * not look like a framebuffer this build draws nothing and says so in ramoops.
+	 */
+	fb_base = 0;
+	fb_pitch = 0;
+	if (looks_like_a_buffer && addr >= DRAM_BASE) {
+		fb_base = addr;
+		fb_pitch = pitch;
+	}
+#endif
+	out("display: OVL0 L0 addr ");
+	out_hex(addr);
+	out(", pitch ");
+	out_hex(pitch);
+	out(", drawing at ");
+	out_hex(fb_base);
+	out(fb_base ? "\n" : " (none: the address is not a framebuffer)\n");
 }
 
 /* Opaque pixels only from here on: XNU's console writes alpha 0. */
@@ -1002,6 +1081,78 @@ static void __attribute__((noreturn)) reset_board(void)
 #if TOUCH_PROBE
 static void touch_hand_back(void);
 #endif
+/* The SPI clock mux as we found it, so that Android can be given it back that way. The probes
+ * need it, and so does the firmware download on the board that has one. */
+/*
+ * A second copy of the log in ramoops' pmsg zone. The console zone cannot carry it past Android's
+ * boot: Linux's ramoops marks every zone single-use (PRZ_FLAG_ZAP_OLD), so at the next boot it
+ * copies the console ring aside and then wipes it, and the kernel's console refills the ring from
+ * its first byte long before anything reads /sys/fs/pstore/console-ramoops-0. The pmsg zone is
+ * read from that copy (persistent_ram_save_old) and nothing writes it again during a normal boot,
+ * so the same lines are still there as pmsg-ramoops-0. Header as the kernel's own writer leaves
+ * it: sig "DBGC", start = size = length (see save_host_keep).
+ */
+/*
+ * Did the last loader run put the kernel's lines (save_host_keep) in pmsg? Then this boot must
+ * not replace them with its own log, even if the run marker did not survive the reset: the pmsg
+ * zone is the only place Android reads the XNU log from.
+ */
+static int pmsg_has_keep(void)
+{
+	static const char head[] = "=== kept for the host by the kernel: ";
+	volatile const struct ramoops_hdr *h = (volatile const struct ramoops_hdr *)RAMOOPS_PMSG;
+	volatile const char *d = (volatile const char *)(RAMOOPS_PMSG + sizeof(struct ramoops_hdr));
+
+	if (h->sig != RAMOOPS_SIG || h->size < sizeof(head) - 1) {
+		return 0;
+	}
+	for (uint32_t i = 0; i < sizeof(head) - 1; i++) {
+		if (d[i] != head[i]) {
+			return 0;
+		}
+	}
+	return 1;
+}
+
+static void pmsg_save_log(void)
+{
+	volatile struct ramoops_hdr *h = (volatile struct ramoops_hdr *)RAMOOPS_PMSG;
+	volatile char *d = (volatile char *)(RAMOOPS_PMSG + sizeof(struct ramoops_hdr));
+	uint32_t cap = RAMOOPS_PMSG_SIZE - sizeof(struct ramoops_hdr);
+	uint32_t size = PLOG_HDR->size, start = PLOG_HDR->start, at = 0;
+
+	if (PLOG_HDR->sig != RAMOOPS_SIG || size > PLOG_CAP) {
+		return;
+	}
+	if (size < PLOG_CAP) {
+		for (uint32_t i = 0; i < size && at < cap; i++) {
+			d[at++] = PLOG_DATA[i];
+		}
+	} else {
+		/* the console ring has wrapped: the oldest byte is at start */
+		for (uint32_t i = start; i < size && at < cap; i++) {
+			d[at++] = PLOG_DATA[i];
+		}
+		for (uint32_t i = 0; i < start && at < cap; i++) {
+			d[at++] = PLOG_DATA[i];
+		}
+	}
+	h->sig = RAMOOPS_SIG;
+	h->start = at;
+	h->size = at;
+	dcache_clean_range(RAMOOPS_PMSG, RAMOOPS_PMSG_SIZE);
+	/* read back, for the screen: this only shows that the store landed, the kernel's own check
+	 * is whether pmsg-ramoops-0 exists after Android boots */
+	out("pmsg: wrote ");
+	out_dec(at);
+	out(" bytes, header ");
+	out_hex(h->sig);
+	out(" ");
+	out_dec(h->start);
+	out(" ");
+	out_dec(h->size);
+	out("\n");
+}
 
 static void __attribute__((noreturn)) chain_android(void)
 {
@@ -1009,7 +1160,15 @@ static void __attribute__((noreturn)) chain_android(void)
 	const volatile uint32_t *img = (const volatile uint32_t *)((uint64_t)_start + CHAIN_OFFSET);
 	uint64_t image_size = (hdr[5] + 7) & ~7ULL; /* res2 */
 
+#if !EARLY_LOG_ONLY
+	/* This boot is Android's: clear a MARK_DONE or MARK_RUNNING left by an XNU run. */
 	marker_set(0);
+#endif
+	out("chain: Android Image at ");
+	out_hex((uint64_t)img);
+	out(", size ");
+	out_hex(image_size);
+	out("\n");
 	if (image_size == 0 || img[14] != 0x644d5241u) { /* "ARM\x64" */
 		out("no Android kernel in this image: reset\n");
 		dbg_delay_ms(3000);
@@ -1018,15 +1177,43 @@ static void __attribute__((noreturn)) chain_android(void)
 #if TOUCH_PROBE
 	touch_hand_back();
 #endif
+	/*
+	 * Where the stub waits while it copies the Image down over this program. CHAIN_STUB_PA is
+	 * the X6826B's free page; on lake nothing is known about LK's own buffers (its ramdisk is
+	 * loaded to a fixed place of LK's choosing), so the stub goes into the one window this
+	 * program already owns: just below its stack, 96 KB under the load address. If LK had put
+	 * anything there, the stack above it would have been writing into that thing already.
+	 */
+	uint64_t stub_pa = CHAIN_STUB_PA;
+#if defined(BOARD_LAKE)
+	stub_pa = 0x40060000ULL;
+	out("chain: stub at ");
+	out_hex(stub_pa);
+	out("\n");
+#endif
 	out("starting Android\n");
+	/* A copy where Android can still read it after its own console has run (pmsg_save_log). */
+	if (!pmsg_has_host_keep) {
+		out("log: the same lines for pstore at ");
+		out_hex(RAMOOPS_PMSG);
+		out("\n");
+		pmsg_save_log();
+	}
+	/* The early log lives in DRAM, not in the cache: this is the last moment it can be put
+	 * there, and anything after it (the stub, the Image, its first instructions) may fall over. */
+	plog_flush();
+#if EARLY_LOG_ONLY
+	/* leave the last line where it can be photographed if Android never comes back */
+	dbg_delay_ms(EARLY_LOG_PAUSE_MS);
+#endif
 
-	volatile uint32_t *dst = (volatile uint32_t *)CHAIN_STUB_PA;
+	volatile uint32_t *dst = (volatile uint32_t *)stub_pa;
 	const volatile uint32_t *src = (const volatile uint32_t *)chain_stub;
 	for (uint64_t i = 0; i < (uint64_t)(chain_stub_end - chain_stub) / 4; i++) {
 		dst[i] = src[i];
 	}
 	__asm__ volatile("dsb sy; ic iallu; dsb sy; isb" ::: "memory");
-	void (*stub)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t) = (void *)CHAIN_STUB_PA;
+	void (*stub)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t) = (void *)stub_pa;
 	stub(lk_dtb, KERNEL_PA, (uint64_t)img, image_size, KERNEL_PA);
 	__builtin_unreachable();
 }
@@ -1136,6 +1323,7 @@ static void save_host_keep(const struct xnu_syms *s)
 	h->start = at;          /* not wrapped: Linux takes data[start..size) then data[0..start) */
 	h->size = at;
 	dcache_clean_range(RAMOOPS_PMSG, RAMOOPS_PMSG_SIZE);
+	pmsg_has_host_keep = 1; /* the kernel's lines win over the loader's log from here on */
 	out("host_keep: ");
 	out_dec(len);
 	out(" bytes into pmsg, ");
@@ -2010,10 +2198,6 @@ static uint32_t cpu_mhz(void)
  */
 #define TOUCH_STAGE         0x50000000ULL
 
-/* The SPI clock mux as we found it, so that Android can be given it back that way. */
-static uint32_t touch_clk_cfg2;
-static int touch_clk_cfg2_seen;
-
 /*
  * The controller keeps its firmware in RAM and loses it at every reset, so whoever boots the
  * phone has to send it afresh -- Android does this at every start, and so must we before a
@@ -2026,17 +2210,15 @@ static int touch_clk_cfg2_seen;
  */
 static uint8_t touch_bring_up_once(void)
 {
-	static const uint32_t gate_clr[4] = { 0x8c, 0xa8, 0xc4, 0x84 };
 	uint8_t buf[64], code = 0;
 	uint32_t got = 0;
 	uint8_t *stage = (uint8_t *)TOUCH_STAGE;
 
-	for (int i = 0; i < 4; i++) {
-		wr32(INFRACFG_BASE + gate_clr[i], 0xffffffffu);
-	}
-	__asm__ volatile("dsb sy");
-	touch_clk_cfg2 = rd32(TOPCKGEN_BASE + CLK_CFG_2);
-	touch_clk_cfg2_seen = 1;
+	/*
+	 * No infra gate is written here. The whole-group writes this used to make closed clocks it
+	 * did not name as well as opening the one it did, and on 25 November that took the phone
+	 * down at boot. SPI2's clock is left as Android and the preloader set it.
+	 */
 	spi_pins_to_spi2();
 	spi_setup();
 
@@ -2124,13 +2306,23 @@ static uint8_t touch_bring_up(void)
 #else /* !TOUCH_NEEDS_FIRMWARE */
 
 /*
- * The FT8057M runs the image in its own flash: there is no ROM bootloader handover, no hundred
- * kilobytes to carry in the loader, and no way to lose the firmware at a reset. All the loader
- * owes it is the reset pulse, given while there is still a console to say so. The SPI bus and
- * the report parser are the kernel driver's job (ft8057_tcm.c).
+ * A board whose chip runs from its own flash only needs the reset pulse (that is the Infinix's
+ * TD4160 path); a board whose chip is loaded by Android into SRAM must be left alone
+ * (TOUCH_NO_RESET, the lake FT8057M). The SPI bus and the report parser are the kernel driver's
+ * job either way.
  */
 static uint8_t touch_bring_up(void)
 {
+#if TOUCH_NO_RESET
+	/*
+	 * A chip of this board whose application Android loaded into SRAM: reset would take it away
+	 * and leave the ROM bootloader behind. Say so, and touch nothing (the kernel driver reads the
+	 * application chip ID and reports what it finds).
+	 */
+	out("touch: " BOARD_TOUCH_NAME " on " BOARD_NAME ", no reset: its application is in SRAM, "
+	    "put there by Android before this reboot\n");
+	return TCM_MODE_APPLICATION;
+#else
 	out("touch: " BOARD_TOUCH_NAME " on " BOARD_NAME ", reset GPIO");
 	out_dec(TOUCH_RESET_PIN);
 	out(" (");
@@ -2139,6 +2331,7 @@ static uint8_t touch_bring_up(void)
 	touch_reset();
 	out("touch: reset released, the controller boots by itself\n");
 	return TCM_MODE_APPLICATION;
+#endif
 }
 
 #endif /* TOUCH_NEEDS_FIRMWARE */
@@ -2177,6 +2370,612 @@ static void big_cores_clock(void)
 	out(" MHz at the same 800 mV\n");
 }
 
+#if EMMC_PROBE
+/*
+ * The kernel's eMMC driver (bsd/dev/redwood_emmc.c) does not initialise the card: it expects LK
+ * to have left MSDC0 powered, clocked, with the card selected and in the transfer state. On lake
+ * the kernel's first read came back "command 0x200" -- that is bit 9, an *active* CMDTMO: the
+ * controller waited for a response and heard none -- and the same request made here also got
+ * CMDTMO while CMD13 (R1, no data) is answered. So commands get through, but the data commands do
+ * not, which is what a controller left in DDR/HS400 with the card out of it looks like.
+ *
+ * The probe reads out the controller state, tries a CMD17 on the bus exactly as LK left it, and
+ * then walks the card back out of HS400 by the JEDEC and Linux route:
+ *
+ *     stop the clock -> CMD0 (reset to 1 bit, default speed) -> CMD1 -> CMD2 -> CMD3 -> CMD7
+ *     -> CMD16 (blklen 512) -> CMD9/CMD8, then HS_TIMING=BW=0 check, then CMD17 at 400 kHz, then
+ *     the same at 25 MHz, and the GPT header is read at each step so the working state is named.
+ *
+ * CMD6 writes the card's EXT_CSD (HS_TIMING/BUS_WIDTH), which is the card's own state and nothing
+ * on the flash; CMD0 resets it to the default. LK re-establishes HS400 on the next boot.
+ *
+ * Read only on the flash apart from that, which is what a handover to XNU needs: this is what the
+ * kernel then reads xnusys through.
+ */
+
+static uint32_t emmc_buf[128] __attribute__((aligned(16)));
+
+/* The controller's clock, bus width and pad delays: the numbers behind a failed read. */
+static void emmc_show_cfg(const char *when)
+{
+	out("eMMC (");
+	out(when);
+	out("): CFG ");
+	out_hex(rd32(MSDC0_BASE + MSDC_CFG));
+	out(", SDC_CFG ");
+	out_hex(rd32(MSDC0_BASE + SDC_CFG));
+	out(", IOCON ");
+	out_hex(rd32(MSDC0_BASE + MSDC_IOCON));
+	out(", PAD_TUNE ");
+	out_hex(rd32(MSDC0_BASE + MSDC_PAD_TUNE0));
+	out(", STS ");
+	out_hex(rd32(MSDC0_BASE + SDC_STS));
+	out("\n");
+}
+
+/* CMD17 of block 1, the GPT header the kernel asks for first: "EFI PART" if it is there. */
+static int emmc_block1(const char *when)
+{
+	memset(emmc_buf, 0, sizeof(emmc_buf));
+	if (!msdc_read(1, 1, emmc_buf)) {
+		out("eMMC CMD17 block 1 (");
+		out(when);
+		out("): ");
+		out(msdc_last.what);
+		out(", status ");
+		out_hex(msdc_last.status);
+		out(", data ");
+		out_dec(msdc_data_done);
+		out(" words, SDC_CFG ");
+		out_hex(rd32(MSDC0_BASE + SDC_CFG));
+		out("\n");
+		return 0;
+	}
+	out("eMMC CMD17 block 1 (");
+	out(when);
+	out("): \"");
+	for (uint32_t i = 0; i < 8; i++) {
+		char c = ((const char *)emmc_buf)[i];
+		out_putc(c >= 0x20 && c < 0x7f ? c : '.');
+	}
+	out("\"\n");
+	return 1;
+}
+
+/* One init command: on failure it says which one and why, and the caller stops the ladder. */
+static int emmc_init_cmd(uint32_t opcode, uint32_t arg, uint32_t rsp, const char *name)
+{
+	if (msdc_cmd(opcode, arg, rsp, name)) {
+		return 1;
+	}
+	out("eMMC ");
+	out(name);
+	out(": ");
+	out(msdc_last.what);
+	out(", status ");
+	out_hex(msdc_last.status);
+	out("\n");
+	return 0;
+}
+
+/* All four response words: for a 136-bit CID/CSD that is the whole thing, for R6/R1 the
+ * first. Printed so a card that answers something unexpected can be named from the log. */
+static void emmc_show_resp(const char *what)
+{
+	out("eMMC ");
+	out(what);
+	out(": RESP ");
+	out_hex(rd32(MSDC0_BASE + SDC_RESP0));
+	out(" ");
+	out_hex(rd32(MSDC0_BASE + SDC_RESP1));
+	out(" ");
+	out_hex(rd32(MSDC0_BASE + SDC_RESP2));
+	out(" ");
+	out_hex(rd32(MSDC0_BASE + SDC_RESP3));
+	out("\n");
+}
+
+static int emmc_reinit(void)
+{
+	uint32_t ocr = 0, status, rca = 0;
+	int ready = 0;
+
+	out("eMMC: putting the card back to 1-bit default speed, as at power-on\n");
+
+	if (!msdc_reset()) {
+		out("eMMC: the controller did not reset\n");
+		return 0;
+	}
+	msdc_bus_width(MSDC_BUS_1BIT);
+	/* A controller reset zeroes SDC_CFG, and with it the data timeout: put back the fields LK
+	 * had (8 bits is applied later by the ladder; DTOC 9 is what makes a slow data phase
+	 * possible at 400 kHz). */
+	msdc_set_bus_cfg(MSDC_BUS_1BIT, 9);
+	if (!msdc_set_clock(0xff, 0)) {
+		out("eMMC: the 400 kHz clock is not stable\n");
+	}
+	dbg_delay_ms(10);
+
+	/* CMD0 is the JEDEC way out of HS400; it has no response, the controller just sends it. */
+	if (!emmc_init_cmd(MMC_GO_IDLE, 0, CMD_RSP_NONE, "CMD0")) {
+		return 0;
+	}
+	out("eMMC CMD0: the card is idle\n");
+
+	/* CMD1 is answered while the card is still powering up; OCR bit 31 says it is ready. */
+	for (uint32_t i = 0; i < 100; i++) {
+		if (!msdc_cmd(MMC_SEND_OP_COND, 0x40ff8080u, CMD_RSP_R3, "CMD1")) {
+			break;
+		}		ocr = rd32(MSDC0_BASE + SDC_RESP0);
+		if (ocr & (1u << 31)) {
+			ready = 1;
+			break;
+		}
+		dbg_delay_ms(10);
+	}
+	if (!ready) {
+		out("eMMC CMD1: the card did not come back, OCR ");
+		out_hex(ocr);
+		out("\n");
+		return 0;
+	}
+	out("eMMC CMD1: OCR ");
+	out_hex(ocr);
+	out("\n");
+
+	/* CMD2's 128-bit CID: RESP0 is its last word, so the manufacturer is its top byte. The
+	 * whole CID goes to the log so the card can be named from a datasheet. */
+	if (!emmc_init_cmd(MMC_ALL_SEND_CID, 0, CMD_RSP_R2, "CMD2")) {
+		return 0;
+	}
+	emmc_show_resp("CMD2: CID");
+	out("eMMC CMD2: CID read, manufacturer ");
+	out_hex(rd32(MSDC0_BASE + SDC_RESP0) >> 24);
+	out("\n");
+
+	/* In identification mode the card has no address yet, so a status request at RCA 0
+	 * should go unanswered; if it is answered, the state bits say where the card thinks
+	 * it is. Cheap, and it tells the two apart in the log. */
+	if (emmc_init_cmd(MMC_SEND_STATUS, 0, CMD_RSP_R1, "CMD13 at RCA 0")) {
+		status = rd32(MSDC0_BASE + SDC_RESP0);
+		out("eMMC CMD13 at RCA 0: status ");
+		out_hex(status);
+		out(", state ");
+		out_dec((status >> 9) & 0xfu);
+		out("\n");
+	} else {
+		out("eMMC CMD13 at RCA 0: no answer, as it should be\n");
+	}
+
+	/*
+	 * CMD3 for an MMC is SET_RELATIVE_ADDR and answers R1, not R6: R6 belongs to the SD
+	 * protocol, where the card picks the address itself and reports it back. On an MMC the
+	 * host picks it, and R1's bits 31:16 are device status, not an address -- reading an RCA
+	 * out of them is what produced "RCA 64" in the 17 November run, and then a CMD9 that could
+	 * not be answered. So the address is the one asked for, and CMD13 at it is the proof that
+	 * the card took it.
+	 */
+	if (!emmc_init_cmd(MMC_SET_RCA, 1u << 16, CMD_RSP_R1, "CMD3")) {
+		return 0;
+	}
+	rca = 1;
+	out("eMMC CMD3: asked for RCA ");
+	out_dec(rca);
+	out(", R1 status ");
+	out_hex(rd32(MSDC0_BASE + SDC_RESP0));
+	out("\n");
+	if (!emmc_init_cmd(MMC_SEND_STATUS, rca << 16, CMD_RSP_R1, "CMD13 at the new RCA")) {
+		out("eMMC: the card does not answer at RCA ");
+		out_dec(rca);
+		out("\n");
+		return 0;
+	}
+	status = rd32(MSDC0_BASE + SDC_RESP0);
+	out("eMMC CMD13: status ");
+	out_hex(status);
+	out(", state ");
+	out_dec((status >> 9) & 0xfu);
+	out((((status >> 9) & 0xfu) == 4) ? " (transfer)\n" : " (not transfer)\n");
+
+	if (!emmc_init_cmd(MMC_SEND_CSD, rca << 16, CMD_RSP_R2, "CMD9")) {
+		return 0;
+	}
+	emmc_show_resp("CMD9: CSD");
+	/* R1 rather than R1b: the response is the same 48 bits, and the card's DAT0 busy time is
+	 * covered by the delay below and by CMD16 being answered only once it is in transfer. */
+	if (!emmc_init_cmd(MMC_SELECT_CARD, rca << 16, CMD_RSP_R1, "CMD7")) {
+		return 0;
+	}
+	dbg_delay_ms(2);
+	/*
+	 * CMD16 is SET_BLKLEN, which exists for SD cards only: an MMC's block length is always
+	 * 512 and the command is not valid there (Linux's mmc_set_blocklen() is never called on
+	 * mmcblk). Asking for it on an eMMC leaves the card in an error state, and every command
+	 * after it comes back with status 0x200 -- which is what the CMD9 after this failed with in
+	 * the 17 November run. So it is not sent.
+	 */
+	if (!emmc_init_cmd(MMC_SEND_STATUS, rca << 16, CMD_RSP_R1, "CMD13")) {
+		return 0;
+	}
+	status = rd32(MSDC0_BASE + SDC_RESP0);
+	out("eMMC: the card is selected, status ");
+	out_hex(status);
+	out(", state ");
+	out_dec((status >> 9) & 0xfu);
+	out("\n");
+	return ((status >> 9) & 0xfu) == 4;     /* 4: transfer, ready for data */
+}
+
+/* The card's EXT_CSD: its own timing and bus width (bytes 185, 183), read with CMD8 once the card
+ * is in the transfer state. CMD8 is an ADTC command in the vendor's encoding, so it carries the
+ * data-type bit as well as R1 -- without it the controller treats the command as having no data
+ * phase and the 512 bytes are never fetched. */
+static uint8_t emmc_extcsd[512] __attribute__((aligned(16)));
+
+static void emmc_show_extcsd(void)
+{
+	if (!msdc_data_read(MMC_SEND_EXT_CSD, 0, CMD_RSP_R1 | CMD_DTYPE_SINGLE, 1, emmc_extcsd)) {
+		out("eMMC CMD8 (EXT_CSD): ");
+		out(msdc_last.what);
+		out(", status ");
+		out_hex(msdc_last.status);
+		out("\n");
+		return;
+	}
+	out("eMMC EXT_CSD: HS_TIMING ");
+	out_dec(emmc_extcsd[185] & 0xf);
+	out(", BUS_WIDTH ");
+	out_dec(emmc_extcsd[183] & 0xf);
+	out(", CARD_TYPE ");
+	out_hex(emmc_extcsd[196]);
+	out(", REV ");
+	out_dec(emmc_extcsd[192]);
+	out("\n");
+}
+
+/* Ask the card itself for HS_TIMING = 0 (default speed) with CMD6, the written twin of the check
+ * above. Argument as Linux's mmc_switch(): access 3 (write byte) at bits 25:24, index at 23:16,
+ * value at 15:8, cmd set at 7:0 -- so index 185 (HS_TIMING), value 0. */
+static int emmc_switch_default(void)
+{
+	uint32_t arg = (3u << 24) | (185u << 16) | (0u << 8) | 0u;
+
+	if (!emmc_init_cmd(MMC_SWITCH, arg, CMD_RSP_R1B, "CMD6 HS_TIMING=0")) {
+		return 0;
+	}
+	out("eMMC CMD6: HS_TIMING 0 accepted, status ");
+	out_hex(rd32(MSDC0_BASE + SDC_RESP0));
+	out("\n");
+	return 1;
+}
+
+/* CMD6, BUS_WIDTH: 0 = 1 bit, 1 = 4 bits, 2 = 8 bits (EXT_CSD byte 183). The card is told first
+ * and the controller follows, the order Linux's mmc_select_bus_width() uses: CMD6 is answered on
+ * DAT0 during the command phase, so it does not matter that the other lines are not in use yet,
+ * and switching the controller before the card would leave the card answering on one line into a
+ * controller that is sampling eight. */
+static int emmc_switch_bus(uint32_t width)
+{
+	uint32_t arg = (3u << 24) | (183u << 16) | ((width & 7u) << 8);
+
+	if (!emmc_init_cmd(MMC_SWITCH, arg, CMD_RSP_R1B, "CMD6 BUS_WIDTH")) {
+		return 0;
+	}
+	/* The switch takes effect after the response; the controller follows the card. SDC_CFG came
+	 * back with a controller reset, so its data-timeout field is set here too. */
+	msdc_set_bus_cfg(width == 8 ? MSDC_BUS_8BIT : width == 4 ? MSDC_BUS_4BIT : MSDC_BUS_1BIT, 9);
+	dbg_delay_ms(2);
+	out("eMMC CMD6: BUS_WIDTH ");
+	out_dec(width);
+	out(" accepted\n");
+	return 1;
+}
+
+/*
+ * The clock and bus-width ladder. A card left at HS400 cannot be read at 400 kHz on one line (that
+ * is about 14 hours for the 2.5 GB the kernel wants), so once the card is out of HS400 the probe
+ * walks the width and speed up, checking a real CMD17 at every step and stopping at the highest
+ * state that works. The state it stops in is the state the kernel's driver inherits.
+ *
+ * Two rules here come straight from Linux's drivers/mmc/host/mtk-sd.c, and the 22 November run
+ * shows what happens without them:
+ *
+ *  1. After ANY failed command or data phase the controller is reset (msdc_reset_hw() in
+ *     msdc_cmd_done() and msdc_data_xfer_done(); msdc_request_done() does it for host->error).
+ *     Without it the next command comes back "controller busy, status 0x100001" -- which is
+ *     exactly what the 8-bit read left behind, and it made CMD6 BUS_WIDTH 1 fail too, so the
+ *     ladder gave up and printed "not readable even at 392 kHz on one line" while one line was
+ *     in fact fine. Worse, that early return meant 25 MHz on one line was never tried at all,
+ *     and that alone is 64 times the 392 kHz it settled for.
+ *
+ *  2. A width change is undone on the card as well as the controller when the read fails: a card
+ *     told "8 bits" while the bus is driven one bit cannot be talked to at all.
+ */
+static uint32_t emmc_width_now = 1;     /* what the card and SDC_CFG are set to */
+static uint32_t emmc_best_div = 0xff;   /* the divider the ladder proved: 0xff 392 kHz, 4 = 25 MHz */
+
+/*
+ * One rung: a clean controller, this width and divider, then a real CMD17 as the proof.
+ *
+ * "Proof" is the GPT header arriving whole -- all 128 words of it -- and not merely the absence
+ * of an error bit. The 22 November run showed why: at 4 and 8 bits the data phase ends with
+ * DATCRCERR (0x8000) even though every byte arrived, and a check that treats that as a failure
+ * threw away a working 25 MHz bus. A CRC error on a *read* is a sampling-window complaint, and
+ * the window is what PAD_TUNE is for; whether the bytes are right is answered by the bytes.
+ */
+static int
+emmc_rung(const char *name, uint32_t width, uint32_t div)
+{
+	msdc_reset();                   /* whatever the previous rung left behind */
+	msdc_set_bus_cfg(width == 8 ? MSDC_BUS_8BIT : width == 4 ? MSDC_BUS_4BIT : MSDC_BUS_1BIT, 9);
+	if (!msdc_set_clock(div, 0)) {
+		out("eMMC: the clock is not stable at ");
+		out(name);
+		out("\n");
+		return 0;
+	}
+	dbg_delay_ms(2);
+
+	memset(emmc_buf, 0, sizeof(emmc_buf));
+	/*
+	 * The return value of msdc_read() is deliberately not the test: a data phase that ends with
+	 * DATCRCERR still delivers every byte, and that is what the 22 November run showed
+	 * ("transfer end, status 0x8000, data 128 words"). msdc_read() reports that as a failure, so
+	 * asking it alone threw away a working 25 MHz bus. The proof is the bytes themselves: the
+	 * buffer was zeroed, so a read that delivered nothing cannot look like the header.
+	 */
+	(void)msdc_read(1, 1, emmc_buf);
+	if (memcmp_n((const uint8_t *)emmc_buf, "EFI PART", 8) == 0) {
+		out("eMMC CMD17 block 1 (");
+		out(name);
+		out("): \"EFI PART\"");
+		if (msdc_last.status & INT_DATCRCERR) {
+			out(" (with DATCRCERR, but the header is whole)");
+		}
+		out("\n");
+		return 1;
+	}
+	/* the bytes are not the header (or none arrived): say what came, so the next run can tell them apart */
+	out("eMMC CMD17 block 1 (");
+	out(name);
+	out("): ");
+	out(msdc_last.what ? msdc_last.what : "wrong data");
+	out(", status ");
+	out_hex(msdc_last.status);
+	out(", data ");
+	out_dec(msdc_data_done);
+	out(" words\n");
+	return 0;
+}
+
+/* Tell the card a new width with CMD6 and let the controller follow; on failure both go back. */
+static int
+emmc_set_width(uint32_t width)
+{
+	if (width == emmc_width_now) {
+		return 1;
+	}
+	if (!emmc_switch_bus(width)) {
+		/* the CMD6 did not go through: neither side changed */
+		return 0;
+	}
+	emmc_width_now = width;
+	return 1;
+}
+
+static void emmc_ladder(void)
+{
+	emmc_best_div = 0xff;
+
+	/* Where the reset left us: one line at 392 kHz, proved. */
+	if (!emmc_rung("1 bit, 392 kHz", 1, 0xff)) {
+		out("eMMC: not readable even at 392 kHz on one line\n");
+		return;
+	}
+	emmc_width_now = 1;
+
+	/*
+	 * The clock first, at the width that already works. 25 MHz on one line is 64 times what
+	 * the probe settled for on 22 November, and it needs nothing but a divider.
+	 */
+	if (emmc_rung("1 bit, 25 MHz", 1, 4)) {
+		emmc_best_div = 4;
+		out("eMMC: the card reads at 25 MHz on one line\n");
+	} else {
+		out("eMMC: 25 MHz did not work on one line; staying at 392 kHz\n");
+	}
+
+	/*
+	 * Then the widths, at whatever clock just proved itself. 4 bits is tried before 8: it is
+	 * the step that works on most cards, and a failure there says nothing about 8.
+	 *
+	 * After a width change that does not hold, msdc_reset() is not enough: it resets the
+	 * CONTROLLER, while the card is left having sent a data phase it believes finished, and the
+	 * next CMD17 on one line comes back as 128 words of something that is not the header (23
+	 * November, twice). So the card is brought up again from CMD0 -- emmc_reinit(), the same
+	 * ladder the probe uses at the start -- and the clock that had been proved is set again after
+	 * it, because CMD0 drops the card to default speed.
+	 */
+	for (int i = 0; i < 2; i++) {
+		uint32_t width = i == 0 ? 4 : 8;
+		int ok;
+
+		if (!emmc_set_width(width)) {
+			out("eMMC: CMD6 BUS_WIDTH ");
+			out_dec(width);
+			out(" did not go through\n");
+			ok = 0;
+		} else {
+			out("eMMC: trying ");
+			out_dec(width);
+			out(" bits at ");
+			out(emmc_best_div == 4 ? "25 MHz" : "392 kHz");
+			out("\n");
+			ok = emmc_rung(width == 4 ? "4 bit" : "8 bit", width, emmc_best_div);
+			if (ok) {
+				out("eMMC: the card reads ");
+				out_dec(width);
+				out("-bit at ");
+				out(emmc_best_div == 4 ? "25 MHz" : "392 kHz");
+				out("\n");
+				continue;
+			}
+			out("eMMC: ");
+			out_dec(width);
+			out(" bits did not hold; the card and the bus go back to one line\n");
+		}
+
+		/*
+		 * Bring the card up from CMD0 rather than nudging the width back: a card that answered
+		 * a failed data phase is not in the state a CMD6 can be trusted to fix.
+		 */
+		if (!emmc_reinit()) {
+			out("eMMC: the card did not come back after ");
+			out_dec(width);
+			out(" bits\n");
+			emmc_best_div = 0xff;
+			emmc_width_now = 1;
+			continue;
+		}
+		emmc_width_now = 1;
+		/* CMD0 left it at default speed: put the clock back to what was proved, and say if it holds */
+		if (!emmc_rung("1 bit again", 1, emmc_best_div)) {
+			emmc_best_div = 0xff;
+			(void)emmc_rung("1 bit, 392 kHz again", 1, 0xff);
+		}
+	}
+}
+
+static void emmc_probe(void)
+{
+	uint32_t cfg = rd32(MSDC0_BASE + MSDC_CFG);
+
+	out("\neMMC (MSDC0) before XNU: CFG ");
+	out_hex(cfg);
+	out(cfg & MSDC_CFG_CKPDN ? ", clock on" : ", clock OFF");
+	out(cfg & MSDC_CFG_CKSTB ? ", stable" : ", NOT stable");
+	out(cfg & MSDC_CFG_CKDRVEN ? ", clock driven" : ", clock NOT driven");
+	out(cfg & MSDC_CFG_MODE ? ", MMC" : ", SD");
+	out(cfg & MSDC_CFG_PIO ? ", PIO" : ", DMA");
+	out(", CKDIV ");
+	out_dec((cfg >> 8) & 0xfffu);
+	out(", CKMOD ");
+	out_dec((cfg >> 20) & 3u);
+	out(cfg & MSDC_CFG_HS400_CK_MODE_EXTRA ? ", HS400 clock" : "");
+	out(", PS ");
+	out_hex(rd32(MSDC0_BASE + MSDC_PS));
+	out(", SDC_CFG ");
+	out_hex(rd32(MSDC0_BASE + SDC_CFG));
+	out(", STS ");
+	out_hex(rd32(MSDC0_BASE + SDC_STS));
+	out(", INT ");
+	out_hex(rd32(MSDC0_BASE + MSDC_INT));
+	out("\n");
+
+	if (!(cfg & MSDC_CFG_CKPDN)) {
+		out("eMMC: the card clock is off; turning it on\n");
+		wr32(MSDC0_BASE + MSDC_CFG, cfg | MSDC_CFG_CKPDN);
+		__asm__ volatile("dsb sy");
+		dbg_delay_ms(10);
+	}
+	if (!(rd32(MSDC0_BASE + MSDC_CFG) & MSDC_CFG_CKSTB)) {
+		/*
+		 * The gates are not touched: writing 0xffffffff to a whole group closed clocks that
+		 * were running, and the eMMC was one of them (25 November, the phone went down at
+		 * boot). A clock that is not stable here is reported, not forced.
+		 */
+		out("eMMC: the card clock is not stable (gates left alone)\n");
+	}
+
+	/* What LK left: status is answered, the block read times out. */
+	if (msdc_wait_idle()) {
+		if (emmc_init_cmd(MMC_SEND_STATUS, 1u << 16, CMD_RSP_R1, "CMD13 (as LK left it)")) {
+			out("eMMC CMD13: the card answered, status ");
+			out_hex(rd32(MSDC0_BASE + SDC_RESP0));
+			out("\n");
+		}
+	} else {
+		out("eMMC: the controller is busy, STS ");
+		out_hex(rd32(MSDC0_BASE + SDC_STS));
+		out("\n");
+	}
+	/* Was a stuck interrupt already latched before this run touches anything? reading it clears
+	 * it, so this is the one chance to see it. */
+	out("eMMC INT before the read: ");
+	out_hex(rd32(MSDC0_BASE + MSDC_INT));
+	out(", data ");
+	out_dec(msdc_data_done);
+	out(" words\n");
+	emmc_block1("as LK left it");
+	out("eMMC CMD17 left ");
+	out_dec(msdc_data_done);
+	out(" words, last ");
+	out(msdc_last.what ? msdc_last.what : "ok");
+	out("\n");
+
+	/* The card's own timing, if CMD8 gets through: the other half of the mismatch. */
+	emmc_show_extcsd();
+
+	if (!emmc_reinit()) {
+		out("eMMC: the card was not brought back; left as it was\n");
+		emmc_block1("after the failed reset");
+		emmc_show_cfg("after the probe");
+		return;
+	}
+	emmc_show_extcsd();
+
+	if (!emmc_block1("1 bit, 392 kHz")) {
+		/* CMD17 fails even now: the card may still be in HS_TIMING 1 from before CMD1,
+		 * so ask it for default speed explicitly and try again. */
+		out("eMMC: asking the card for default speed (CMD6)\n");
+		if (emmc_switch_default()) {
+			emmc_block1("after CMD6 HS_TIMING=0");
+		}
+	}
+
+	emmc_ladder();
+	emmc_show_extcsd();
+
+	/*
+	 * Whatever the ladder ended on is what XNU gets: the driver in the kernel
+	 * (bsd/dev/redwood_emmc.c) initialises nothing and reads through MSDC0 exactly as it is
+	 * left here, so the speed the ladder proved is the speed the boot gets.
+	 *
+	 * Until 22 November this block threw that away: it reset the controller and set one line at
+	 * 392 kHz "for XNU", so a ladder that had found 25 MHz was undone on the last line of the
+	 * probe, and every run after it read the system image at 45 KB/s. It is only a fallback
+	 * now, for the case where the ladder could not leave anything readable behind.
+	 */
+	msdc_reset();
+	msdc_set_bus_cfg(emmc_width_now == 8 ? MSDC_BUS_8BIT :
+	    emmc_width_now == 4 ? MSDC_BUS_4BIT : MSDC_BUS_1BIT, 9);
+	msdc_set_clock(emmc_best_div, 0);
+	dbg_delay_ms(10);
+	if (emmc_block1("left for XNU")) {
+		out("eMMC: left for XNU at ");
+		out_dec(emmc_width_now);
+		out(" bit, ");
+		out(emmc_best_div == 0xff ? "392 kHz" : emmc_best_div == 4 ? "25 MHz" : "another clock");
+		out("\n");
+	} else {
+		/* the ladder's state did not survive being re-applied: go back to what is certain */
+		out("eMMC: WARNING the ladder's state does not read; back to 392 kHz on one line\n");
+		msdc_reset();
+		msdc_set_bus_cfg(MSDC_BUS_1BIT, 9);
+		msdc_set_clock(0xff, 0);
+		dbg_delay_ms(10);
+		emmc_width_now = 1;
+		emmc_best_div = 0xff;
+		if (emmc_block1("left for XNU")) {
+			out("eMMC: left readable at 392 kHz on one line\n");
+		} else {
+			out("eMMC: WARNING the state left for XNU does not read\n");
+		}
+	}
+	emmc_show_cfg("after the probe");
+}
+#endif /* EMMC_PROBE */
+
 static void __attribute__((noreturn)) run_xnu(void)
 {
 	struct payload_info pi;
@@ -2194,7 +2993,7 @@ static void __attribute__((noreturn)) run_xnu(void)
 	out(" bytes\n");
 
 	const struct mach_header_64 *mh = (const struct mach_header_64 *)pi.kernel;
-	uint64_t vm_hi = 0, entry_va = 0;
+	uint64_t vm_hi = 0, entry_va = 0, entry_off = 0;
 	const struct load_command *lc = (const struct load_command *)(mh + 1);
 	for (uint32_t i = 0; i < mh->ncmds; i++, lc = (const void *)((const uint8_t *)lc + lc->cmdsize)) {
 		if (lc->cmd == LC_SEGMENT_64) {
@@ -2210,6 +3009,21 @@ static void __attribute__((noreturn)) run_xnu(void)
 			memcpy((void *)dst_pa, pi.kernel + sg->fileoff, sg->filesize);
 		} else if (lc->cmd == LC_UNIXTHREAD) {
 			entry_va = ((const uint64_t *)((const uint8_t *)lc + 16))[32];
+		} else if (lc->cmd == LC_MAIN) {
+			/* LLVM's ld64.lld writes LC_MAIN (a file offset) where Apple's ld64 writes
+			 * LC_UNIXTHREAD (the address); a kernel linked with it needs this branch. */
+			entry_off = *(const uint64_t *)((const uint8_t *)lc + 8);
+		}
+	}
+	if (!entry_va && entry_off) {
+		lc = (const struct load_command *)(mh + 1);
+		for (uint32_t i = 0; i < mh->ncmds; i++, lc = (const void *)((const uint8_t *)lc + lc->cmdsize)) {
+			const struct segment_command_64 *sg = (const void *)lc;
+			if (lc->cmd == LC_SEGMENT_64 && entry_off >= sg->fileoff &&
+			    entry_off < sg->fileoff + sg->filesize) {
+				entry_va = sg->vmaddr + (entry_off - sg->fileoff);
+				break;
+			}
 		}
 	}
 	out("kernel at ");
@@ -2266,28 +3080,25 @@ static void __attribute__((noreturn)) run_xnu(void)
 	}
 
 	/*
-	 * Everything written to /dev/console -- the kernel's own text and whatever the first
-	 * programs print -- goes through uart_putc, and on this phone that is a PL011 driver
-	 * writing into nothing. Send it to loader_log_putc instead (same argument, a character in
-	 * w0), which keeps it in the kernel's log buffer and puts it out of the MediaTek UART as
-	 * well. Without this the only voice userland has is lost.
+	 * Everything userland writes to /dev/console goes through uart_putc_options, the console's
+	 * own putc; on this phone that is a PL011 driver writing into nothing. Send it to
+	 * loader_log_putc instead (same argument, a character in w0), which keeps the byte in the
+	 * kernel's log buffer and puts it out of the MediaTek UART as well. Without it the first
+	 * programs have no voice at all.
+	 *
+	 * uart_putc -- kprintf's way out -- is NOT patched: the kernel's serial_putc_crlf() calls
+	 * loader_log_putc itself (xnu/hakios.patch, pexpert/arm/pe_kprintf.c), so patching it too
+	 * made every line arrive twice, interleaved with itself ("[ ok ] fork[ ok ] fork").
+	 * Likewise uart_putc_options must not be double-counted: one patch, one line.
 	 */
-	if (s.log_putc) {
-		/* uart_putc is kprintf's way out, uart_putc_options the console's (and so userland's) */
-		const uint64_t from[2] = { 0, 0 };
+	if (s.log_putc && s.uart_putc_options) {
+		volatile uint32_t *at = (volatile uint32_t *)kva_to_pa(s.uart_putc_options);
+		int64_t rel = (int64_t)(s.log_putc - s.uart_putc_options) >> 2;
 
-		for (int i = 0; i < 2; i++) {
-			if (!from[i]) {
-				continue;
-			}
-			volatile uint32_t *at = (volatile uint32_t *)kva_to_pa(from[i]);
-			int64_t rel = (int64_t)(s.log_putc - from[i]) >> 2;
-
-			if (rel >= -(1 << 25) && rel < (1 << 25)) {
-				at[0] = 0x14000000u | ((uint32_t)rel & 0x03ffffffu); /* b loader_log_putc */
-			}
+		if (rel >= -(1 << 25) && rel < (1 << 25)) {
+			at[0] = 0x14000000u | ((uint32_t)rel & 0x03ffffffu); /* b loader_log_putc */
+			out("uart_putc_options -> loader_log_putc\n");
 		}
-		out("uart_putc and uart_putc_options -> loader_log_putc\n");
 	}
 
 	/*
@@ -2453,6 +3264,9 @@ static void __attribute__((noreturn)) run_xnu(void)
 		__asm__ volatile("dc cvac, %0" : : "r"(at));
 	}
 	__asm__ volatile("dsb sy");
+#if EMMC_PROBE
+	emmc_probe();
+#endif
 	out("Jumping to XNU...\n");
 	jump_to_kernel(kva_to_pa(entry_va), ba_pa);
 	__builtin_unreachable();
@@ -2653,6 +3467,7 @@ static void msdc_self_test(void)
 
 
 #if TOUCH_PROBE
+#if TOUCH_NEEDS_FIRMWARE
 /*
  * Room for the firmware and the fourteen header bytes in front of it: plain DRAM that nothing
  * else keeps. The loader's image ends before 0x400c0000, XNU's log ring sits at 0x47b1c9c0 and
@@ -2814,23 +3629,11 @@ static void touch_probe(void)
 	uint32_t got = 0;
 	int r;
 
-	/*
-	 * The clock gates of the infra bus (Linux clk-mt6768.c): a bit set in a status register
-	 * means that clock is held off. SPI2's is one of them, so open all four registers' worth --
-	 * opening a gate only lets a clock run, it tells nothing to do anything.
-	 */
-	static const uint32_t gate_clr[4] = { 0x8c, 0xa8, 0xc4, 0x84 };
-
-	for (int i = 0; i < 4; i++) {
-		wr32(INFRACFG_BASE + gate_clr[i], 0xffffffffu);
-	}
-	__asm__ volatile("dsb sy");
-	touch_clk_cfg2 = rd32(TOPCKGEN_BASE + CLK_CFG_2);
-	touch_clk_cfg2_seen = 1;
+	/* No infra gate is written: SPI2's clock is as Android and the preloader set it. */
 	spi_pins_to_spi2();
 	spi_setup();
 	out("\nSPI2: pins ");
-	out_hex(rd32(GPIO_BASE + GPIO_MODE3));
+	out_hex(rd32(GPIO_BASE + 0x330));      /* GPIO_MODE3: the four pins' function */
 	out(", clock mux ");
 	out_hex(rd32(TOPCKGEN_BASE + CLK_CFG_2));
 	out(", interrupt ");
@@ -3000,6 +3803,9 @@ static void touch_probe(void)
 	out_hex(fingers);
 	out(" of them with a finger on the glass\n");
 }
+
+#endif /* TOUCH_NEEDS_FIRMWARE: the TD4160 half */
+
 /*
  * Android's driver expects this chip where a power-on leaves it: in its ROM bootloader, with the
  * bus as the preloader set it. Finding anything else it gives up on the touch screen for that
@@ -3009,16 +3815,745 @@ static void touch_probe(void)
  */
 static void touch_hand_back(void)
 {
-	if (touch_clk_cfg2_seen) {
-		uint32_t mask = SPI_SEL_FIELD | SPI_SEL_PDN;
-
-		wr32(TOPCKGEN_BASE + CLK_CFG_2_SET, touch_clk_cfg2 & mask);
-		wr32(TOPCKGEN_BASE + CLK_CFG_2_CLR, ~touch_clk_cfg2 & mask);
-	}
+	/* The clock mux is no longer touched, so there is nothing to give back that way. */
+#if TOUCH_NEEDS_FIRMWARE
 	spi_pins_to_spi2();
 	__asm__ volatile("dsb sy");
 	tcm_reset();
+#else
+	/*
+	 * The FT8057M half: SPI0's pads are the preloader's and this probe never borrowed them, and
+	 * the chip runs from its own flash, so nothing has to be reset back into a ROM bootloader.
+	 * The clock mux above is the whole of what the probe changed.
+	 */
+	__asm__ volatile("dsb sy");
+#endif
 }
+#if !TOUCH_NEEDS_FIRMWARE
+/*
+ * The POCO C75's FocalTech FT8057M: find out, from the loader, whether SPI0 and the chip's
+ * register protocol work at all. This is the lake counterpart of touch_probe() above and it exists
+ * for the same reason -- the loader's cycle is four minutes and the kernel's is a rebuild on a Mac
+ * (docs/touch-handover.md). It writes nothing to the chip: only reads attend it.
+ *
+ * The framing is FTS 5.x, the one this port already uses for the same family on the other phone
+ * (drivers/input/hakios.goodix.c, focaltech_read): four header bytes, three dummy bytes, then the
+ * data, then a CRC-16/Kermit of the data. The first probe here tried "register, one dummy, data"
+ * and every register came back 0x85 -- the chip never saw its address. That header is below.
+ */
+#define FT_READ_CTRL        0xa0        /* READ_CMD, data CRC enabled */
+#define FT_HEADER_LEN       7           /* 4 header bytes + 3 dummy */
+#define FT_MAX_DATA         23          /* 7 header + 21 report + 2 CRC = 32, the SPI FIFO */
+
+/* CRC-16/Kermit (polynomial 0x8408 reflected, initial 0xffff), as the vendor's rckit_crc16(). */
+__attribute__((unused)) static uint16_t
+ft_crc16(const uint8_t *data, uint32_t length)
+{
+	uint16_t crc = 0xffff;
+
+	for (uint32_t i = 0; i < length; i++) {
+		crc ^= data[i];
+		for (int bit = 0; bit < 8; bit++) {
+			crc = (crc & 1) ? (uint16_t)((crc >> 1) ^ 0x8408) : (uint16_t)(crc >> 1);
+		}
+	}
+	return crc;
+}
+
+/* Every byte that crossed the wire, so an answer can be read rather than guessed at. */
+__attribute__((unused)) static void
+ft_show(const char *tag, const uint8_t *tx, const uint8_t *rx, uint32_t n)
+{
+	out(tag);
+	out("\n      out:");
+	for (uint32_t i = 0; i < n; i++) {
+		out(" ");
+		out_hex(tx[i]);
+	}
+	out("\n      in :");
+	for (uint32_t i = 0; i < n; i++) {
+		out(" ");
+		out_hex(rx[i]);
+	}
+	out("\n");
+}
+
+/*
+ * Framing A: the FTS 5.x header this port already uses for the same family on the other phone
+ * (drivers/input/hakios.goodix.c): four header bytes, three dummy bytes, the data, and a
+ * CRC-16/Kermit of the data at the end. Returns 1 when the chip's status byte is clean and the CRC
+ * matches, 0 otherwise, with `status` and `crc_ok` saying which of the two failed.
+ */
+__attribute__((unused)) static int
+ft_read_fts5(uint8_t reg, uint8_t *data, uint32_t length, uint8_t *status, int *crc_ok)
+{
+	uint8_t tx[FT_HEADER_LEN + FT_MAX_DATA + 2];
+	uint8_t rx[FT_HEADER_LEN + FT_MAX_DATA + 2];
+	uint32_t total = FT_HEADER_LEN + length + 2;
+	uint16_t expected, received;
+
+	if (status)
+		*status = 0;
+	if (crc_ok)
+		*crc_ok = 0;
+	if (length == 0 || length > FT_MAX_DATA) {
+		return 0;
+	}
+	memset(tx, 0, sizeof(tx));
+	memset(rx, 0, sizeof(rx));
+	tx[0] = reg;
+	tx[1] = FT_READ_CTRL;
+	tx[2] = (uint8_t)(length >> 8);
+	tx[3] = (uint8_t)length;
+
+	if (!spi_xfer(tx, rx, total)) {
+		return 0;
+	}
+	if (status)
+		*status = rx[3];
+	if (rx[3] & 0xa0) {             /* bit 7 busy, bit 5 CRC error */
+		return 0;
+	}
+	expected = ft_crc16(rx + FT_HEADER_LEN, length);
+	received = (uint16_t)(rx[FT_HEADER_LEN + length] | (rx[FT_HEADER_LEN + length + 1] << 8));
+	memcpy(data, rx + FT_HEADER_LEN, length);
+	if (expected == received) {
+		return 1;
+	}
+	if (crc_ok)
+		*crc_ok = 1;                /* the bytes came, the CRC in them did not match */
+	return 0;
+}
+
+/*
+ * The same frame the driver builds in fts_write(): register, the three-byte length, three more
+ * header bytes, then the payload. fts_write_reg(reg, value) is length 1 with one payload byte.
+ */
+__attribute__((unused)) static int
+ft_write_fts5(uint8_t reg, const uint8_t *data, uint32_t length)
+{
+	uint8_t tx[FT_HEADER_LEN + FT_MAX_DATA];
+
+	if (length == 0 || length > FT_MAX_DATA) {
+		return 0;
+	}
+	memset(tx, 0, sizeof(tx));
+	tx[0] = reg;
+	tx[1] = 0;
+	tx[2] = (uint8_t)(length >> 8);
+	tx[3] = (uint8_t)length;
+	memcpy(tx + FT_HEADER_LEN, data, length);
+	return spi_xfer(tx, NULL, FT_HEADER_LEN + length);
+}
+
+/*
+ * fts_hid2std() in the phone's driver. Register 0xeb answers eb aa 08 when the panel is already
+ * speaking the standard register protocol. If not, writing aa 09 to 0xeb switches it over; ten to
+ * twelve milliseconds later register 0x00 carries that same eb aa 08 signature. Until this
+ * happens every register except the chip ID reads as 0xef filler and no report ever arrives.
+ */
+__attribute__((unused)) static int
+ft_hid2std(void)
+{
+	uint8_t answer[3];
+
+	memset(answer, 0, sizeof(answer));
+	if (ft_read_fts5(0xeb, answer, sizeof(answer), NULL, NULL)) {
+		out("   hid2std: register 0xeb:");
+		for (uint32_t i = 0; i < sizeof(answer); i++) {
+			out(" ");
+			out_hex(answer[i]);
+		}
+		out("\n");
+		if (answer[0] == 0xeb && answer[1] == 0xaa && answer[2] == 0x08)
+			return 1;
+	} else {
+		out("   hid2std: reading register 0xeb failed\n");
+	}
+
+	{
+		static const uint8_t cmd[2] = { 0xaa, 0x09 };
+
+		if (!ft_write_fts5(0xeb, cmd, sizeof(cmd))) {
+			out("   hid2std: write failed\n");
+			return 0;
+		}
+	}
+	dbg_delay_ms(12);
+	memset(answer, 0, sizeof(answer));
+	if (!ft_read_fts5(0x00, answer, sizeof(answer), NULL, NULL)) {
+		out("   hid2std: read failed\n");
+		return 0;
+	}
+	out("   hid2std answer:");
+	for (uint32_t i = 0; i < sizeof(answer); i++) {
+		out(" ");
+		out_hex(answer[i]);
+	}
+	out("\n");
+	return answer[0] == 0xeb && answer[1] == 0xaa && answer[2] == 0x08;
+}
+
+/*
+ * enter_work_mode() in the phone's driver: register 0x00 is 0 in work mode, 0x40 in factory mode.
+ * Write 0x00 = 0, wait 18 ms, read it back (20 times), then settle for 200 ms. Without this the
+ * chip answers register reads with its firmware's idle bytes and never sends a touch report.
+ */
+__attribute__((unused)) static int
+ft_enter_work_mode(void)
+{
+	uint8_t value = 0xff;
+	uint8_t zero = 0;
+
+	if (ft_read_fts5(0x00, &value, 1, NULL, NULL) && value == 0) {
+		out("   work mode already on (register 0x00 = 0)\n");
+		return 1;
+	}
+	out("   register 0x00 = ");
+	out_hex(value);
+	out(" -- entering work mode\n");
+	for (uint32_t attempt = 1; attempt <= 5; attempt++) {
+		(void)ft_write_fts5(0x00, &zero, 1);
+		dbg_delay_ms(18);
+		for (uint32_t poll = 0; poll < 20; poll++) {
+			if (ft_read_fts5(0x00, &value, 1, NULL, NULL) && value == 0) {
+				out("   work mode after ");
+				out_dec(attempt);
+				out(" write(s)\n");
+				dbg_delay_ms(200);
+				return 1;
+			}
+			dbg_delay_ms(18);
+		}
+	}
+	out("   work mode failed (register 0x00 = ");
+	out_hex(value);
+	out(")\n");
+	return 0;
+}
+
+/*
+ * The sequence fts_ts_probe_entry() in the phone's own ft8057m_spi.ko runs, up to four times if
+ * the chip does not answer (that retry loop is why this one is a loop too):
+ *
+ *   1. the reset line high, then low for 2-4 ms, then high again;
+ *   2. 12-13 ms -- the chip loads its firmware out of its own flash;
+ *   3. a write of 0x55 = 0xaa: the bytes 55 00 00 01 00 00 00 aa. Without it the chip answers
+ *      every read with a well-formed frame of the same bytes (0xef, "crc ok"), which reads like a
+ *      broken bus and is not one: on 26 November the id only appeared once this write was there;
+ *   4. 12-14 ms, then register 0x90, two bytes: 0x80 0x57.
+ */
+__attribute__((unused)) static void
+ft_handshake(void)
+{
+	static const uint8_t handshake[8] = { 0x55, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0xaa };
+	uint8_t rx[8];
+
+	pin_mode_gpio(TOUCH_RESET_PIN);
+	pin_output(TOUCH_RESET_PIN);
+	pin_set(TOUCH_RESET_PIN, 1);
+	__asm__ volatile("dsb sy");
+	dbg_delay_ms(1);
+
+	pin_set(TOUCH_RESET_PIN, 0);
+	__asm__ volatile("dsb sy");
+	dbg_delay_ms(3);
+
+	pin_set(TOUCH_RESET_PIN, 1);
+	__asm__ volatile("dsb sy");
+	dbg_delay_us(12000);
+
+	spi_setup();
+	memset(rx, 0, sizeof(rx));
+	(void)spi_xfer(handshake, rx, sizeof(handshake));
+	dbg_delay_us(13000);
+}
+
+/*
+ * One register read, printed on a line: the bytes, whether the chip's status byte is clean, and
+ * whether the CRC of those bytes matches.
+ */
+__attribute__((unused)) static int
+ft_read_show(const char *name, uint8_t reg, uint32_t length, const uint8_t *want)
+{
+	uint8_t data[32];
+	uint8_t status = 0;
+	int crc_bad = 0;
+	int ok;
+
+	if (length > sizeof(data)) {
+		length = sizeof(data);
+	}
+	memset(data, 0, sizeof(data));
+	ok = ft_read_fts5(reg, data, length, &status, &crc_bad);
+	out("   ");
+	out(name);
+	out(":");
+	for (uint32_t i = 0; i < length; i++) {
+		out(" ");
+		out_hex(data[i]);
+	}
+	if (!ok && !crc_bad && status == 0) {
+		out(" -- nothing came back\n");
+		return 0;
+	}
+	out(ok ? " ok" : " BAD");
+	if (want) {
+		uint32_t differs = 0;
+
+		for (uint32_t i = 0; i < length; i++) {
+			differs |= data[i] != want[i];
+		}
+		if (!differs) {
+			goto same;
+		}
+		out(" (want");
+		for (uint32_t i = 0; i < length; i++) {
+			out(" ");
+			out_hex(want[i]);
+		}
+		out(")");
+	}
+same:
+	out(", status ");
+	out_hex(status);
+	out(", crc ");
+	out(crc_bad ? "bad" : "ok");
+	out("\n");
+	return ok;
+}
+
+/*
+ * The touch reports themselves, the way the driver will read them: register 0x00, 21 bytes (three
+ * of header and three points of six). The line goes low while a report waits, and the driver reads
+ * only then; this also reads on a timer, so that a run where nobody touched the screen still says
+ * whether the register answers and what it answers with.
+ */
+__attribute__((unused)) static void
+ft8057_reports(void)
+{
+	uint8_t buf[2 + 10 * 6];
+	uint32_t seen = 0, lows = 0, reads = 0, raw_shown = 0;
+
+	out("\n=== TOUCH THE SCREEN NOW: 20 seconds ===\n");
+	for (uint32_t tick = 0; tick < 200; tick++) {
+		if (!pin_get(TOUCH_IRQ_PIN)) {
+			lows++;
+			/*
+			 * fts_irq_handler() reads while the line stays low, not once a tick: the
+			 * chip keeps reporting until the last finger is up.
+			 */
+			for (uint32_t burst = 0; burst < 16 && !pin_get(TOUCH_IRQ_PIN); burst++) {
+				uint32_t proto, n, need, off, reg;
+				uint32_t point_at, point_len;
+
+				memset(buf, 0, sizeof(buf));
+				if (!ft_read_fts5(0x01, buf, 21, NULL, NULL)) {
+					break;
+				}
+				reads++;
+				/*
+				 * Protocol A carries the points in six bytes after a two-byte
+				 * header; protocol B in eight after four.  The first read always
+				 * returns 21 bytes (two points); fts_irq_handler() then asks for
+				 * the rest from the next register in the report window, 21 bytes
+				 * at a time here because the controller's FIFO is 32.
+				 */
+				proto = buf[1] >> 4;
+				n = buf[1] & 0x0fu;
+				if (proto == 2) {
+					point_at = 4;
+					point_len = 8;
+				} else {
+					point_at = 2;
+					point_len = 6;
+				}
+				need = point_at + n * point_len;
+				if (need > sizeof(buf)) {
+					need = sizeof(buf);
+				}
+				for (off = 21, reg = 0x16; off < need; reg += 21) {
+					uint32_t chunk = need - off;
+
+					if (chunk > 21) {
+						chunk = 21;
+					}
+					if (!ft_read_fts5((uint8_t)reg, buf + off, chunk, NULL, NULL)) {
+						break;
+					}
+					off += chunk;
+				}
+				if (raw_shown < 6) {
+					out("raw ");
+					out_dec(raw_shown + 1);
+					out(":");
+					for (uint32_t i = 0; i < need && i < 12; i++) {
+						out(" ");
+						out_hex(buf[i]);
+					}
+					out("\n");
+					raw_shown++;
+				}
+				if (n == 0) {
+					continue;
+				}
+				out("report ");
+				out_dec(seen + 1);
+				out(": ");
+				out_dec(n);
+				out(" point(s)");
+				for (uint32_t i = 0; i < n; i++) {
+					const uint8_t *p = buf + point_at + i * point_len;
+
+					if (p + point_len > buf + sizeof(buf)) {
+						break;
+					}
+					out(" (");
+					if (proto == 2) {
+						out_dec(p[1] | ((uint32_t)(p[0] & 0x0fu) << 8));
+						out(", ");
+						out_dec(p[3] | ((uint32_t)(p[2] & 0x0fu) << 8));
+						out(") e");
+						out_dec(p[0] >> 6);
+						out(" i");
+						out_dec(p[2] >> 4);
+						out(" p");
+						out_dec(p[5]);
+					} else {
+						out_dec(p[3] | ((uint32_t)(p[2] & 0x0fu) << 8));
+						out(", ");
+						out_dec(p[1] | ((uint32_t)(p[0] & 0x0fu) << 8));
+						out(") e");
+						out_dec(p[0] >> 6);
+						out(" i");
+						out_dec(p[2] >> 4);
+						out(" p");
+						out_dec(p[4]);
+					}
+				}
+				out("\n");
+				seen++;
+			}
+		} else if (tick % 10 == 0) {
+			memset(buf, 0, sizeof(buf));
+			if (ft_read_fts5(0x01, buf, 21, NULL, NULL)) {
+				reads++;
+			}
+		}
+		if (tick % 50 == 49) {
+			out("... ");
+			out_dec((200 - tick - 1) / 10);
+			out(" s left, ");
+			out_dec(lows);
+			out(" low samples, ");
+			out_dec(reads);
+			out(" reads\n");
+		}
+		dbg_delay_ms(100);
+	}
+	out("reports read: ");
+	out_dec(seen);
+	out(", times the line was low: ");
+	out_dec(lows);
+	out(", register reads: ");
+	out_dec(reads);
+	out("\n");
+}
+
+/*
+ * The FT8057M runs no application out of its own flash. Android's driver downloads
+ * focaltech_fw_hkc.bin on every boot: reset, 0x55 = 0xaa into the boot ROM, then the image in
+ * 0x7ff0-byte pieces -- register 0xad carries the address of the piece, 0xae the piece itself --
+ * and finally command 0x08 starts it. The loader has to do the same, or every register except
+ * the boot ID (0x90 = 0x80 0x57) reads 0xef and no report ever arrives.
+ *
+ * The pieces are far larger than the controller's 32-byte FIFO, so they go out over the same
+ * four pins driven by hand (spi_bitbang_xfer_mode0), which holds chip select for the whole
+ * frame. At a few microseconds a bit the 70 KB take a couple of seconds -- once per boot.
+ */
+#define FT_FW_BLOCK 0x7ff0u
+
+static uint8_t ft_fw_frame[7 + FT_FW_BLOCK];
+
+static void
+ft_fw_raw(const uint8_t *tx, uint32_t len)
+{
+	spi_xfer_stream(tx, NULL, len);
+}
+
+static int
+ft_fw_block(uint32_t addr, const uint8_t *data, uint32_t len)
+{
+	uint8_t where[3];
+
+	if (len == 0 || len > FT_FW_BLOCK) {
+		return 0;
+	}
+	where[0] = (uint8_t)(addr >> 16);
+	where[1] = (uint8_t)(addr >> 8);
+	where[2] = (uint8_t)addr;
+	if (!ft_write_fts5(0xad, where, sizeof(where))) {
+		return 0;
+	}
+	ft_fw_frame[0] = 0xae;
+	ft_fw_frame[1] = 0;
+	ft_fw_frame[2] = (uint8_t)(len >> 8);
+	ft_fw_frame[3] = (uint8_t)len;
+	ft_fw_frame[4] = 0;
+	ft_fw_frame[5] = 0;
+	ft_fw_frame[6] = 0;
+	memcpy(ft_fw_frame + 7, data, len);
+	ft_fw_raw(ft_fw_frame, 7 + len);
+	return 1;
+}
+
+/* FocalTech's ECC: CRC-16, polynomial 0x8408 reflected, initial 0, over big-endian 16-bit words. */
+static uint16_t
+ft_ecc16(const uint8_t *data, uint32_t len)
+{
+	uint16_t crc = 0;
+
+	for (uint32_t i = 0; i + 1 < len; i += 2) {
+		crc ^= (uint16_t)((data[i] << 8) | data[i + 1]);
+		for (int bit = 0; bit < 16; bit++) {
+			crc = (crc & 1) ? (uint16_t)((crc >> 1) ^ 0x8408) : (uint16_t)(crc >> 1);
+		}
+	}
+	return crc;
+}
+
+/* The same read frame as ft_read_fts5, but over the four hand-driven pins. */
+static int
+ft_bb_read(uint8_t reg, uint8_t *data, uint32_t len)
+{
+	uint8_t tx[7 + 16 + 2];
+	uint8_t rx[7 + 16 + 2];
+	uint32_t total = 7 + len + 2;
+
+	if (len > 16) {
+		return 0;
+	}
+	memset(tx, 0, sizeof(tx));
+	memset(rx, 0, sizeof(rx));
+	tx[0] = reg;
+	tx[1] = 0xa0;
+	tx[2] = (uint8_t)(len >> 8);
+	tx[3] = (uint8_t)len;
+	spi_xfer_stream(tx, rx, total);
+	memcpy(data, rx + 7, len);
+	return (rx[3] & 0xa0) ? 0 : 1;
+}
+
+/*
+ * fts_ecc_check() in the phone's driver: command 0xcc is given an address and a length, the
+ * chip answers at 0xce (status) and 0xcd (its CRC, two bytes, big-endian). A matching CRC says
+ * the piece really is in the chip's RAM; a mismatch says the download never arrived.
+ */
+static void
+ft_fw_verify(const char *what, uint32_t addr, const uint8_t *data, uint32_t len)
+{
+	uint8_t cmd[6], status = 0, ecc[2] = { 0, 0 };
+	uint16_t host, chip;
+
+	cmd[0] = (uint8_t)(addr >> 16);
+	cmd[1] = (uint8_t)(addr >> 8);
+	cmd[2] = (uint8_t)addr;
+	cmd[3] = (uint8_t)(len >> 16);
+	cmd[4] = (uint8_t)(len >> 8);
+	cmd[5] = (uint8_t)len;
+	if (!ft_write_fts5(0xcc, cmd, sizeof(cmd))) {
+		out("   ");
+		out(what);
+		out(" ecc: command failed\n");
+		return;
+	}
+	dbg_delay_ms(2);
+	(void)ft_read_fts5(0xce, &status, 1, NULL, NULL);
+	if (!ft_read_fts5(0xcd, ecc, 2, NULL, NULL)) {
+		out("   ");
+		out(what);
+		out(" ecc: read failed\n");
+		return;
+	}
+	host = ft_ecc16(data, len);
+	chip = (uint16_t)((ecc[0] << 8) | ecc[1]);
+	out("   ");
+	out(what);
+	out(" ecc: chip 0x");
+	out_hex(chip);
+	out(", host 0x");
+	out_hex(host);
+	out(", status 0x");
+	out_hex(status);
+	out(chip == host ? " -- match\n" : " -- MISMATCH\n");
+}
+
+static int
+ft_fw_download(void)
+{
+	static const uint8_t start[7] = { 0x08, 0, 0, 0, 0, 0, 0 };
+	uint32_t off, len;
+	uint8_t id = 0;
+
+	if (FT8057_FW_SIZE == 0 ||
+	    FT8057_PRAM_SIZE + FT8057_DRAM_SIZE > FT8057_FW_SIZE) {
+		out("   no FT8057M firmware in this build\n");
+		return 0;
+	}
+	out("   firmware download: pram ");
+	out_dec(FT8057_PRAM_SIZE);
+	out(" bytes, dram ");
+	out_dec(FT8057_DRAM_SIZE);
+	out(" bytes\n");
+	for (off = 0; off < FT8057_PRAM_SIZE; off += FT_FW_BLOCK) {
+		len = FT8057_PRAM_SIZE - off;
+		if (len > FT_FW_BLOCK) {
+			len = FT_FW_BLOCK;
+		}
+		if (!ft_fw_block(off, ft8057_fw + off, len)) {
+			out("   pram write failed at ");
+			out_dec(off);
+			out("\n");
+			return 0;
+		}
+	}
+	for (off = 0; off < FT8057_DRAM_SIZE; off += FT_FW_BLOCK) {
+		len = FT8057_DRAM_SIZE - off;
+		if (len > FT_FW_BLOCK) {
+			len = FT_FW_BLOCK;
+		}
+		if (!ft_fw_block(0xd00000u + off, ft8057_fw + FT8057_PRAM_SIZE + off, len)) {
+			out("   dram write failed at ");
+			out_dec(off);
+			out("\n");
+			return 0;
+		}
+	}
+	ft_fw_verify("pram", 0, ft8057_fw, FT8057_PRAM_SIZE);
+	ft_fw_verify("dram", 0xd00000u, ft8057_fw + FT8057_PRAM_SIZE, FT8057_DRAM_SIZE);
+
+	ft_fw_raw(start, sizeof(start));
+	dbg_delay_ms(10);
+
+	/*
+	 * fts_wait_tp_to_valid() in the phone's driver polls the application chip ID (0xA3) for
+	 * about a second; 0x80 means the image is running.
+	 */
+	for (uint32_t i = 1; i <= 40; i++) {
+		id = 0;
+		if (ft_read_fts5(0xa3, &id, 1, NULL, NULL) && id != 0x00 && id != 0xef) {
+			out("   firmware running, chip id 0x");
+			out_hex(id);
+			out(" after ");
+			out_dec(i * 50);
+			out(" ms\n");
+			return 1;
+		}
+		dbg_delay_ms(50);
+	}
+	out("   firmware did not start (0xa3 = ");
+	out_hex(id);
+	out(")\n");
+	return 0;
+}
+
+static void
+ft8057_probe(void)
+{
+	static const uint8_t want_id[2] = { 0x80, 0x57 };      /* FT8057; 0x80 0xa7 is some of the family */
+	uint8_t id[2];
+	uint8_t status = 0;
+	int crc_bad = 0;
+
+	out("\nSPI0 clock gate: CG1_STA ");
+	out_hex(rd32(INFRACFG_BASE + 0x98));
+	out(" (bit 1 clear means the clock was already on; nothing is written here)\n");
+
+	out("SPI0: clock mux ");
+	out_hex(rd32(TOPCKGEN_BASE + CLK_CFG_2));
+	out(", pins 25-28 function ");
+	for (uint32_t pin = TOUCH_SPI_PIN_CS; pin <= TOUCH_SPI_PIN_MI; pin++) {
+		uint32_t reg = rd32(GPIO_BASE + 0x300u + 0x10u * (pin / 8u));
+		uint32_t f = (reg >> ((pin % 8u) * 4u)) & 0xfu;
+
+		out_dec(f);
+	}
+
+	out("\ninterrupt (GPIO");
+	out_dec(TOUCH_IRQ_PIN);
+	out(") ");
+	pin_mode_gpio(TOUCH_IRQ_PIN);
+	pin_input(TOUCH_IRQ_PIN);
+	out(pin_get(TOUCH_IRQ_PIN) ? "high\n" : "LOW (a report may be waiting)\n");
+
+	spi_set_mode(SPI_MODE0);
+#if TOUCH_NO_RESET
+	/*
+	 * Release reset if LK left it low, but do not pulse it: a pulse loses the application
+	 * Android downloaded into the chip's SRAM. High and a short wait is all this path does.
+	 */
+	pin_mode_gpio(TOUCH_RESET_PIN);
+	pin_output(TOUCH_RESET_PIN);
+	pin_set(TOUCH_RESET_PIN, 1);
+	__asm__ volatile("dsb sy");
+	dbg_delay_ms(TOUCH_RESET_BOOT_MS);
+	out("   no reset pulse: reset high, using the firmware Android left running\n");
+#else
+	for (uint32_t attempt = 1; attempt <= 3; attempt++) {
+		out("attempt ");
+		out_dec(attempt);
+		out(": reset, 12 ms, write 0x55 = 0xaa, 13 ms, then reads\n");
+		ft_handshake();
+
+		if (ft_read_show("read 0x90", 0x90, 2, want_id)) {
+			out("   the chip is answering\n");
+			break;
+		}
+		ft_read_show("read 0xa3", 0xa3, 1, NULL);
+		ft_read_show("read 0xa8", 0xa8, 1, NULL);
+	}
+	{
+		uint8_t bb[2] = { 0, 0 };
+
+		if (ft_bb_read(0x90, bb, 2)) {
+			out("   stream read 0x90: ");
+			out_hex(bb[0]);
+			out(" ");
+			out_hex(bb[1]);
+			out("\n");
+		} else {
+			out("   stream read 0x90: no answer\n");
+		}
+	}
+
+	/*
+	 * The boot ROM answers 0x90 with 0x80 0x57; every other register is 0xef until the
+	 * application is downloaded (see ft_fw_download). After that 0xA3 reads 0x80, 0xA6 the
+	 * firmware version and 0xA8 the vendor ID, as fts_dump_reg shows under Android.
+	 */
+	if (!ft_fw_download()) {
+		out("   the chip is still in its boot ROM\n");
+	}
+#endif /* TOUCH_NO_RESET */
+	ft_read_show("read 0xa3 (app id)", 0xa3, 1, NULL);
+	ft_read_show("read 0x00 (power)", 0x00, 1, NULL);
+	ft_read_show("read 0x90 (boot id)", 0x90, 2, NULL);
+	ft_read_show("read 0xa6", 0xa6, 1, NULL);       /* firmware version */
+	ft_read_show("read 0xa8", 0xa8, 1, NULL);       /* vendor id */
+	(void)id;
+	(void)status;
+	(void)crc_bad;
+
+	ft8057_reports();
+
+	out("transfers that never ran: ");
+	out_dec(spi_act_stuck);
+	out("\n");
+
+	touch_hand_back();
+}
+
+#endif /* !TOUCH_NEEDS_FIRMWARE */
 #endif /* TOUCH_PROBE */
 
 /* ---- choosing what to boot ---- */
@@ -3433,15 +4968,109 @@ static const char cam_probe_flag[] = "DARWIN-REDWOOD:CAM-PROBE";
 
 void mtkloader_main(uint64_t dtb)
 {
+	/*
+	 * Ramoops first of all, before the watchdog and before any device is touched: this record
+	 * is what Android shows after the next boot as /sys/fs/pstore/console-ramoops-0, and it has
+	 * to survive the loader dying anywhere below. Every line goes into the zone as it is
+	 * produced, and plog_flush() puts it in DRAM before anything that can hang.
+	 */
+	/* What the previous boot left in the two zones, before this one touches them. The addresses
+	 * are only right if these are the kernel's own headers: sig "DBGC" and the length its last
+	 * boot wrote. A zero sig means this program is writing where ramoops is not. */
+	uint32_t was_c_sig = PLOG_HDR->sig, was_c_start = PLOG_HDR->start, was_c_size = PLOG_HDR->size;
+	volatile struct ramoops_hdr *was_pm = (volatile struct ramoops_hdr *)RAMOOPS_PMSG;
+	uint32_t was_p_sig = was_pm->sig, was_p_start = was_pm->start, was_p_size = was_pm->size;
+
+	/* The XNU log may already be in pmsg from the run that just reset the phone. */
+	pmsg_has_host_keep = pmsg_has_keep();
 	uint32_t mark = marker_get();
 
+	/*
+	 * When the previous run came back from XNU, its log is still in the console zone
+	 * (xnu_returned or the watcher wrote it there before the reset). Do not reset that zone:
+	 * the kernel's ramoops probe is the only reader left, and it runs after this program. A
+	 * normal boot gets the old reset, so the zone starts with this run's lines.
+	 */
+	int console_valid = was_c_sig == RAMOOPS_SIG && was_c_start <= was_c_size &&
+			    was_c_size <= PLOG_CAP;
+	int keep_console = console_valid &&
+			   (pmsg_has_host_keep || mark == MARK_DONE || mark == MARK_RUNNING);
+	if (!keep_console) {
+		plog_reset();
+	}
+	out("== mtkloader: early log, board " BOARD_NAME "\n");
+	out("stage 1: entered, LK dtb ");
+	out_hex(dtb);
+	out("\n");
+	out("zones before us: console ");
+	out_hex(was_c_sig);
+	out(" ");
+	out_dec(was_c_start);
+	out(" ");
+	out_dec(was_c_size);
+	out(", pmsg ");
+	out_hex(was_p_sig);
+	out(" ");
+	out_dec(was_p_start);
+	out(" ");
+	out_dec(was_p_size);
+	out("\n");
+	out(keep_console ? "console: the previous log is kept for pstore\n" :
+	    "console: reset for this boot\n");
+	plog_flush();
+
 	wdt_disable();
+	out("stage 2: watchdog off, marker ");
+	out_hex(mark);
+	out(" at ");
+	out_hex(MARKER_PA);
+	out("\n");
+
 	lk_dtb = dtb;
 	display_find();
+	/*
+	 * lake's panel has a waterdrop notch and rounded corners over its first pixels: text drawn
+	 * from y=0 is written where the panel shows nothing, which is why the first lines of an
+	 * earlier run could not be read. Start below them, so a photograph of the screen has the
+	 * whole log, the first stage included.
+	 */
+#if defined(BOARD_LAKE)
+	fbcon_init(fb_base, fb_pitch, 160, 1);
+#else
 	fbcon_init(fb_base, fb_pitch, 0, 1);
+#endif
+	/* Stages 1 and 2 were logged before the panel was found, so they reached ramoops but never
+	 * the screen. Draw what is already in the log now, and carry on below it. */
+	for (uint32_t i = 0; i < PLOG_HDR->size; i++) {
+		fbcon_putc(PLOG_DATA[i]);
+	}
+	out("stage 3: ramoops console ");
+	out_hex(RAMOOPS_CONSOLE);
+	out(" len ");
+	out_hex(RAMOOPS_CONSOLE_SIZE);
+	out(", pmsg ");
+	out_hex(RAMOOPS_PMSG);
+	out(" len ");
+	out_hex(RAMOOPS_PMSG_SIZE);
+	out("\n");
+	plog_flush();
+
+#if EARLY_LOG_ONLY
+	/*
+	 * Nothing else: no touch, no payload, no XNU. The point of this build is to find out
+	 * whether LK -> this program -> Android's Image works at all; the log says how far it got
+	 * even if the Image then fails.
+	 */
+	out("stage 4: early-log build, nothing else is brought up\n");
+	out("stage 5: handing over to Android\n");
+	chain_android();
+#endif
 
 	if (mark == MARK_DONE) {
-		/* XNU's log was saved when it came back; leave ramoops as it is. */
+		/* XNU's log was saved when it came back; leave ramoops as it is. The pmsg zone holds
+		 * the kernel's lines (save_host_keep), not this boot's loader log, so chain_android()
+		 * must not replace them. They are what Android is about to read as pmsg-ramoops-0. */
+		pmsg_has_host_keep = 1;
 		chain_android();
 	}
 	if (mark == MARK_RUNNING) {
@@ -3456,7 +5085,11 @@ void mtkloader_main(uint64_t dtb)
 	fbc.x = 0;
 	fbc.y = fbc.top = 0;
 	out("== mtkloader: touch screen probe ==\n");
-	touch_probe();
+#if TOUCH_NEEDS_FIRMWARE
+	touch_probe();                  /* the TD4160's TCM protocol (SPI2, firmware in RAM) */
+#else
+	ft8057_probe();                 /* the FT8057M's register protocol (SPI0, flash firmware) */
+#endif
 	dbg_delay_ms(4000);
 	chain_android();
 #endif
