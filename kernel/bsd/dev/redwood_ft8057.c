@@ -63,7 +63,12 @@ extern kern_return_t thread_terminate(thread_t thread);
 
 #define PIN_IRQ             1               /* low while a report waits */
 
-#define SPI_TICKS           2               /* 26 MHz over four: 6.5 MHz, under the chip's 8 */
+/*
+ * The source is what Android leaves running, syspll3_d2 at 109.2 MHz (mtkloader/mtkspi.h measured
+ * it: CLK_CFG_2 = 0x1000101). Sixty-four ticks a period divide that by thirty-two: 3.4 MHz, the
+ * same setup the loader's probe read the chip with.
+ */
+#define SPI_TICKS           16              /* 109.2 MHz over 32: 3.4 MHz */
 
 /* ---- registers: Linux's drivers/spi/spi-mt65xx.c, "mediatek,mt6765-spi" ---- */
 
@@ -216,15 +221,29 @@ spi_xfer(const uint8_t *tx, uint8_t *rx, uint32_t len)
 
 	{
 		uint64_t ten_ms, deadline;
+		uint32_t spin = 0;
 
 		nanoseconds_to_absolutetime(10ULL * 1000 * 1000, &ten_ms);
 		deadline = mach_absolute_time() + ten_ms;
 
+		/*
+		 * The time limit alone is not a limit here: a read of a register whose module clock is
+		 * gated does not return at all, and the thread then waits on the bus for ever (the
+		 * 29 November run: "the bus is set up" and then nothing, while every other core went on
+		 * printing). The spin count bounds the wait whatever the clock does, and the first few
+		 * iterations say what the registers look like.
+		 */
 		while ((rd(spi, SPI_CMD) & SPI_CMD_ACT) ||
 		    (rd(spi, SPI_STATUS0) & SPI_STATUS0_BUSY)) {
-			if (mach_absolute_time() >= deadline) {
+			if (spin < 3) {
+				printf("ft8057: waiting: CMD %#x STATUS0 %#x (spin %u)\n",
+				    rd(spi, SPI_CMD), rd(spi, SPI_STATUS0), spin);
+			}
+			if (mach_absolute_time() >= deadline || ++spin > 200000) {
 				touch_stalls++;
-				touch_failed = "the SPI controller never started (act set after 10 ms)";
+				touch_failed = "the SPI controller never started (act set)";
+				printf("ft8057: the transfer did not finish: CMD %#x STATUS0 %#x "
+				    "after %u spins\n", rd(spi, SPI_CMD), rd(spi, SPI_STATUS0), spin);
 				wr(spi, SPI_CMD, SPI_CMD_RST);
 				return 0;
 			}
@@ -416,6 +435,8 @@ ft_thread(__unused void *parameter, __unused wait_result_t result)
 	gpio = ml_io_map(GPIO_PHYS, GPIO_SIZE);
 	printf("ft8057: spi mapped at %#llx, gpio at %#llx\n", (unsigned long long)spi,
 	    (unsigned long long)gpio);
+	printf("ft8057: a first read of the bus: CMD %#x STATUS0 %#x\n", rd(spi, SPI_CMD),
+	    rd(spi, SPI_STATUS0));
 	pin_mode_gpio(PIN_IRQ);
 	pin_input(PIN_IRQ);
 	spi_setup();
