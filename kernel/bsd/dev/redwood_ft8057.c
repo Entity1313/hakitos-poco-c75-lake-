@@ -107,6 +107,17 @@ extern kern_return_t thread_terminate(thread_t thread);
 
 #define SPI_FIFO_BYTES      32
 
+/*
+ * INFRA's clock gates, read only for now: CG1_STA bit 1 is SPI0. The loader's probe prints the
+ * same register (mtkloader/mtkloader.c, ft8057_probe) and saw 0x3e70 there, bit 1 clear: the gate
+ * was open because LK had left it open. If the kernel sees it set, the shift engine has no clock
+ * and that, not the framing, is why every transfer reports itself done and moves no byte.
+ */
+#define INFRA_PHYS          0x10001000
+#define INFRA_SIZE          0x1000
+#define INFRA_CG1_STA       0x98
+#define INFRA_CG1_SPI0_BIT  (1u << 1)
+
 /* ---- the GPIO block (mtkloader/mtkspi.h has the same, with the bank arithmetic spelled out) ---- */
 
 #define GPIO_MODE(pin)      (0x300u + 0x10u * ((uint32_t)(pin) / 8u))
@@ -142,7 +153,7 @@ extern kern_return_t thread_terminate(thread_t thread);
 
 /* ---- state ---- */
 
-static vm_offset_t spi, gpio;
+static vm_offset_t spi, gpio, infra;
 static uint64_t touch_reports, touch_points, touch_stalls;
 static uint32_t last_x, last_y;
 static uint32_t irq_seen_low;
@@ -204,7 +215,7 @@ static int
 spi_xfer(const uint8_t *tx, uint8_t *rx, uint32_t len)
 {
 	static uint32_t xfers;          /* the first two transfers say what the bus does */
-	bool trace = xfers < 2;
+	bool trace = xfers < 5;
 
 	if (len == 0 || len > SPI_FIFO_BYTES) {
 		return 0;
@@ -258,7 +269,8 @@ spi_xfer(const uint8_t *tx, uint8_t *rx, uint32_t len)
 	}
 	(void)rd(spi, SPI_STATUS1);     /* this one clears by a read; STATUS0 is read-only */
 	if (trace) {
-		printf("ft8057: a transfer of %u bytes ran, STATUS1 %#x\n", len, rd(spi, SPI_STATUS1));
+		printf("ft8057: a transfer of %u bytes ran, STATUS0 %#x STATUS1 %#x, "
+		    "the receive FIFO is next\n", len, rd(spi, SPI_STATUS0), rd(spi, SPI_STATUS1));
 	}
 	for (uint32_t i = 0; i < len; i += 4) {
 		uint32_t word = rd(spi, SPI_RX_DATA);
@@ -268,6 +280,9 @@ spi_xfer(const uint8_t *tx, uint8_t *rx, uint32_t len)
 				rx[i + k] = (uint8_t)(word >> (k * 8));
 			}
 		}
+	}
+	if (trace) {
+		printf("ft8057: the receive FIFO gave the %u bytes\n", len);
 	}
 	return 1;
 }
@@ -444,10 +459,13 @@ ft_thread(__unused void *parameter, __unused wait_result_t result)
 
 	spi = ml_io_map(TOUCH_SPI_PHYS, TOUCH_SPI_SIZE);
 	gpio = ml_io_map(GPIO_PHYS, GPIO_SIZE);
+	infra = ml_io_map(INFRA_PHYS, INFRA_SIZE);
 	printf("ft8057: spi mapped at %#llx, gpio at %#llx\n", (unsigned long long)spi,
 	    (unsigned long long)gpio);
-	printf("ft8057: a first read of the bus: CMD %#x STATUS0 %#x\n", rd(spi, SPI_CMD),
-	    rd(spi, SPI_STATUS0));
+	printf("ft8057: INFRA CG1_STA %#x (SPI0's gate %s)\n", rd(infra, INFRA_CG1_STA),
+	    (rd(infra, INFRA_CG1_STA) & INFRA_CG1_SPI0_BIT) ? "is CLOSED" : "is open");
+	printf("ft8057: a first read of the bus: CMD %#x STATUS0 %#x STATUS1 %#x\n",
+	    rd(spi, SPI_CMD), rd(spi, SPI_STATUS0), rd(spi, SPI_STATUS1));
 	pin_mode_gpio(PIN_IRQ);
 	pin_input(PIN_IRQ);
 	spi_setup();
