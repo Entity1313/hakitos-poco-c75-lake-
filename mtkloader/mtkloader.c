@@ -2324,12 +2324,22 @@ static uint8_t touch_bring_up(void)
 {
 #if TOUCH_NO_RESET
 	/*
-	 * A chip of this board whose application Android loaded into SRAM: reset would take it away
-	 * and leave the ROM bootloader behind. Say so, and touch nothing (the kernel driver reads the
-	 * application chip ID and reports what it finds).
+	 * A chip of this board whose application Android loaded into SRAM: a reset pulse would take
+	 * it away and leave the ROM bootloader behind. So no pulse -- but the line itself has to be
+	 * released: LK leaves it low, and a chip held in reset drives nothing, which is exactly what
+	 * the kernel read on 2 December (ten zeros for 0xa3, no matter what the bus did). High, a
+	 * short wait, and the chip inside keeps its application.
 	 */
-	out("touch: " BOARD_TOUCH_NAME " on " BOARD_NAME ", no reset: its application is in SRAM, "
-	    "put there by Android before this reboot\n");
+	out("touch: " BOARD_TOUCH_NAME " on " BOARD_NAME ", no reset pulse (the application is in "
+	    "SRAM, put there by Android); releasing the line\n");
+	pin_mode_gpio(TOUCH_RESET_PIN);
+	pin_output(TOUCH_RESET_PIN);
+	pin_set(TOUCH_RESET_PIN, 1);
+	__asm__ volatile("dsb sy");
+	dbg_delay_ms(TOUCH_RESET_BOOT_MS);
+	out("touch: reset line is high (GPIO");
+	out_dec(TOUCH_RESET_PIN);
+	out(pin_get(TOUCH_RESET_PIN) ? ", reads high)\n" : ", still reads LOW)\n");
 	return TCM_MODE_APPLICATION;
 #else
 	out("touch: " BOARD_TOUCH_NAME " on " BOARD_NAME ", reset GPIO");
@@ -2345,8 +2355,40 @@ static uint8_t touch_bring_up(void)
 
 #endif /* TOUCH_NEEDS_FIRMWARE */
 
-/* ---- the big cores' clock ---- */
+#if !TOUCH_NEEDS_FIRMWARE
+/*
+ * One chip-ID read, no reset and no handshake: exactly what the kernel's driver will do, a few
+ * milliseconds earlier. The 2 December runs had the kernel read ten zero bytes for 0xa3, while
+ * the loader's own probe (which runs before the eMMC ladder) reads the chip fine, so this says
+ * which of the loader's later steps takes the bus down.
+ */
+static void ft_alive(const char *when)
+{
+	uint8_t tx[10], rx[10];
 
+	memset(tx, 0, sizeof(tx));
+	tx[0] = 0xa3;                   /* register: the application chip ID */
+	tx[1] = 0xa0;                   /* read */
+	tx[3] = 1;
+	memset(rx, 0, sizeof(rx));
+	spi_set_mode(SPI_MODE0);
+	spi_setup();
+	out("touch bus ");
+	out(when);
+	if (!spi_xfer(tx, rx, sizeof(tx))) {
+		out(": the transfer did not run\n");
+		return;
+	}
+	out(": 0xa3 reads ");
+	for (unsigned i = 0; i < sizeof(rx); i++) {
+		out_hex(rx[i]);
+		out(" ");
+	}
+	out("\n");
+}
+#endif /* !TOUCH_NEEDS_FIRMWARE */
+
+/* ---- the big cores' clock ---- */
 /*
  * LK leaves the big cluster (Cortex-A75) at 1087 MHz with its rail at 800 mV. MediaTek's own table
  * for this chip (cpufreq_v1, mach/mt6768, "OPP table B") runs it at 1176 MHz at that very voltage,
@@ -3271,7 +3313,13 @@ static void __attribute__((noreturn)) run_xnu(void)
 	 * owed here and the bus is the kernel driver's (ft8057_tcm.c).
 	 */
 	touch_bring_up();
+#if !TOUCH_NEEDS_FIRMWARE
+	ft_alive("after the touch step");
+#endif
 	big_cores_clock();
+#if !TOUCH_NEEDS_FIRMWARE
+	ft_alive("after the big cores' clock");
+#endif
 	/*
 	 * Nothing of ours is left on the panel: iOS paints only what it draws, and where it does not
 	 * reach, what LK wrote there stays -- its "Orange State: your device has been unlocked"
@@ -3282,8 +3330,33 @@ static void __attribute__((noreturn)) run_xnu(void)
 		__asm__ volatile("dc cvac, %0" : : "r"(at));
 	}
 	__asm__ volatile("dsb sy");
+#if !TOUCH_NEEDS_FIRMWARE
+	ft_alive("after the framebuffer clear");
+#endif
 #if EMMC_PROBE
 	emmc_probe();
+#endif
+#if !TOUCH_NEEDS_FIRMWARE
+	ft_alive("after the eMMC ladder");
+#endif
+	/* Read-only, and the last word before the kernel: the same two registers the probe prints,
+	 * where SPI0's clock mux is 0x1000101 (syspll3_d2, 109.2 MHz) and CG1_STA's bit 1 is clear
+	 * while the gate is open. If the kernel's first transfer afterwards still moves no byte,
+	 * these two lines say whether the clock changed between the probe and the jump. */
+	out("SPI0 before XNU: clock mux ");
+	out_hex(rd32(TOPCKGEN_BASE + CLK_CFG_2));
+	out(" CG1_STA ");
+	out_hex(rd32(INFRACFG_BASE + 0x98));
+	out(" CFG2 ");
+	out_hex(rd32(TOUCH_SPI_BASE + 0x28));
+	out("\n");
+#if !TOUCH_NEEDS_FIRMWARE
+	/*
+	 * And the bus itself, milliseconds before the kernel gets it: the same transfer the driver
+	 * makes first. If this shows the ID and the kernel's does not, the state changes across the
+	 * jump; if it shows zeros, the loader has already lost the chip.
+	 */
+	ft_alive("right before XNU");
 #endif
 	out("Jumping to XNU...\n");
 	jump_to_kernel(kva_to_pa(entry_va), ba_pa);
