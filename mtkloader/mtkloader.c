@@ -145,6 +145,15 @@ static const uint8_t core_order[8] = { 0, 7, 6, 1, 2, 3, 4, 5 };
 #ifndef EMMC_PROBE
 #define EMMC_PROBE          0
 #endif
+/*
+ * 1: with EMMC_PROBE, read the card and go straight back to Android instead of starting XNU.
+ * The probe is the fast half of the work on the eMMC's width and clock: a run that only reads the
+ * card and takes the log back is about a minute, where a run that boots iOS is ten (at one line,
+ * 25 MHz, the system image alone takes minutes to read).
+ */
+#ifndef EMMC_PROBE_ONLY
+#define EMMC_PROBE_ONLY     0
+#endif
 /* 1: check at EL1 that the timer interrupts arrive at all (diagnostics, leaves GIC state). */
 #ifndef TIMER_PROBE
 #define TIMER_PROBE         0
@@ -2656,7 +2665,12 @@ static int emmc_switch_default(void)
  * controller that is sampling eight. */
 static int emmc_switch_bus(uint32_t width)
 {
-	uint32_t arg = (3u << 24) | (183u << 16) | ((width & 7u) << 8);
+	/* EXT_CSD byte 183 takes 0 (1 bit), 1 (4 bits) or 2 (8 bits) -- not the width itself: with
+	 * 4 or 8 there the card refuses the switch and stays on one line, while the controller goes
+	 * to four or eight and reads nothing but CRC errors (the 22 November runs, "status 0x8000,
+	 * data 0 words"). */
+	uint32_t value = width == 8 ? 2u : width == 4 ? 1u : 0u;
+	uint32_t arg = (3u << 24) | (183u << 16) | (value << 8);
 
 	if (!emmc_init_cmd(MMC_SWITCH, arg, CMD_RSP_R1B, "CMD6 BUS_WIDTH")) {
 		return 0;
@@ -2666,8 +2680,12 @@ static int emmc_switch_bus(uint32_t width)
 	msdc_set_bus_cfg(width == 8 ? MSDC_BUS_8BIT : width == 4 ? MSDC_BUS_4BIT : MSDC_BUS_1BIT, 9);
 	dbg_delay_ms(2);
 	out("eMMC CMD6: BUS_WIDTH ");
+	out_dec(value);
+	out(" (");
 	out_dec(width);
-	out(" accepted\n");
+	out(" lines) accepted, status ");
+	out_hex(rd32(MSDC0_BASE + SDC_RESP0));
+	out("\n");
 	return 1;
 }
 
@@ -5080,6 +5098,15 @@ void mtkloader_main(uint64_t dtb)
 	}
 
 	plog_reset();
+#if EMMC_PROBE && EMMC_PROBE_ONLY
+	fb_rect(0, 0, PANEL_W, PANEL_H, 0xff000000u);
+	fbc.x = 0;
+	fbc.y = fbc.top = 0;
+	out("== mtkloader: eMMC probe (back to Android afterwards) ==\n");
+	emmc_probe();
+	dbg_delay_ms(3000);
+	chain_android();
+#endif
 #if TOUCH_PROBE
 	fb_rect(0, 0, PANEL_W, PANEL_H, 0xff000000u);
 	fbc.x = 0;
