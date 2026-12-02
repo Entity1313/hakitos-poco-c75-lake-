@@ -311,6 +311,7 @@ ft_read(uint8_t reg, void *dst, uint32_t len)
 	uint8_t rx[FT_HEADER_LEN + FT_PIECE + 2];
 	uint32_t total = FT_HEADER_LEN + len + 2;
 	uint16_t expected, received;
+	static uint32_t bad;            /* the first three failures say why, the rest are counted */
 
 	if (len == 0 || total > sizeof(tx)) {
 		return 0;
@@ -323,17 +324,30 @@ ft_read(uint8_t reg, void *dst, uint32_t len)
 	tx[3] = (uint8_t)len;
 
 	if (!spi_xfer(tx, rx, total)) {
+		if (bad++ < 3) {
+			printf("ft8057: register %#x: the transfer did not run\n", reg);
+		}
 		return 0;
 	}
 	if (rx[3] & 0xa0) {             /* bit 7 busy, bit 5 CRC error */
+		if (bad++ < 3) {
+			printf("ft8057: register %#x: the header says %#x (bit 7 busy, bit 5 CRC)\n",
+			    reg, rx[3]);
+		}
 		return 0;
 	}
 	expected = ft_crc16(rx + FT_HEADER_LEN, len);
 	received = (uint16_t)(rx[FT_HEADER_LEN + len] |
 	    (rx[FT_HEADER_LEN + len + 1] << 8));
 	if (expected != received) {
+		if (bad++ < 3) {
+			printf("ft8057: register %#x: CRC %#x, the chip said %#x; "
+			    "bytes %#x %#x %#x %#x %#x %#x %#x\n", reg, expected, received,
+			    rx[0], rx[1], rx[2], rx[3], rx[4], rx[5], rx[6]);
+		}
 		return 0;
 	}
+	bad = 0;
 	memcpy(dst, rx + FT_HEADER_LEN, len);
 	return 1;
 }
@@ -478,8 +492,14 @@ ft_thread(__unused void *parameter, __unused wait_result_t result)
 	 * without the firmware image -- say so once and leave the bus alone.
 	 */
 	for (uint32_t i = 0; i < 50; i++) {
-		if (ft_read(FT_REG_CHIP_ID, &id, 1) && id == 0x80) {
+		int ok = ft_read(FT_REG_CHIP_ID, &id, 1);
+
+		if (ok && id == 0x80) {
 			break;
+		}
+		if (i < 4) {
+			printf("ft8057: attempt %u: %s, id %#x\n", i,
+			    ok ? "the read went through" : "the read did not", id);
 		}
 		delay(10 * 1000);
 	}
