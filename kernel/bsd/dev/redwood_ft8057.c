@@ -556,10 +556,14 @@ ft_thread(__unused void *parameter, __unused wait_result_t result)
 			}
 		}
 		if (tick % (60 * (1000000 / poll_us)) == 0) {
+			uint32_t opens = 0, reads_ = 0;
+
+			redwood_touch_stats(&opens, &reads_);
 			printf("ft8057: so far %llu reports and %llu finger positions, the last at %u, "
 			    "%u; the interrupt line has been low %u times; %llu transfers did not "
-			    "finish%s%s\n",
+			    "finish; %s has been opened %u times and read %u%s%s\n",
 			    touch_reports, touch_points, last_x, last_y, irq_seen_low, touch_stalls,
+			    REDWOOD_TOUCH_DEVICE, opens, reads_,
 			    touch_failed ? "; " : "", touch_failed ? touch_failed : "");
 		}
 		delay(poll_us);
