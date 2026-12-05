@@ -414,6 +414,19 @@ ft_report(const uint8_t *buf, uint32_t length)
 		n = (length - at) / step;
 	}
 	touch_reports++;
+	{
+		static uint32_t shown;
+
+		/* The 2 December run counted 338 reports while nobody touched the screen, so the raw
+		 * frame matters more than the count: the first three say whether the chip sent a real
+		 * report or the driver read something stale after a spurious interrupt. */
+		if (shown < 3) {
+			shown++;
+			printf("ft8057: raw %u: %#x %#x %#x %#x %#x %#x %#x %#x (proto %u, %u points)\n",
+			    length, buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7],
+			    proto, n);
+		}
+	}
 	for (uint32_t i = 0; i < n; i++) {
 		const uint8_t *p = buf + at + i * step;
 		uint32_t event = p[0] >> 6;
