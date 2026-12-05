@@ -527,8 +527,9 @@ static LCK_MTX_DECLARE(mali_job_lock, &mali_lock_group);
 
 /*
  * Until a job is done, without keeping a core busy: a moment of polling for the short ones, then
- * asleep 200 us at a time. The wait used to spin (delay(10) in a loop) for as long as the GPU
- * worked -- a whole core of the four lost to every frame's rendering.
+ * asleep 100 us at a time (200 until 5 December: the Infinix's own file sleeps 100, and that is
+ * one frame's latency the window server does not wait for). The wait used to spin (delay(10) in a
+ * loop) for as long as the GPU worked -- a whole core of the four lost to every frame's rendering.
  */
 static int mali_wait_event;
 static LCK_MTX_DECLARE(mali_wait_lock, &mali_lock_group);
@@ -551,7 +552,7 @@ wait_job(uint32_t at, uint32_t mask, uint32_t want, uint32_t ms)
 		}
 		uint64_t nap;
 
-		clock_interval_to_deadline(200, NSEC_PER_USEC, &nap);
+		clock_interval_to_deadline(100, NSEC_PER_USEC, &nap);
 		lck_mtx_lock(&mali_wait_lock);
 		(void)lck_mtx_sleep_deadline(&mali_wait_lock, LCK_SLEEP_DEFAULT, (event_t)&mali_wait_event, THREAD_UNINT, nap);
 		lck_mtx_unlock(&mali_wait_lock);
