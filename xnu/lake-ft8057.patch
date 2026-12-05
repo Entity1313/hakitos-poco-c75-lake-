@@ -677,6 +677,38 @@ index 5605f35..7a3e751 100644
  void redwood_mali_init(void);            /* boot-arg mali=1: the Infinix's Mali-G52 brought up */
  void redwood_mtkkeys_init(void);         /* boot-arg buttons=2: the Infinix's power and volume keys */
  void redwood_buttons_init(void);        /* boot-arg buttons=1: the phone's power and volume keys */
+diff --git a/xnu/files/iokit/Kernel/MiniIOMobileFramebuffer.cpp b/xnu/files/iokit/Kernel/MiniIOMobileFramebuffer.cpp
+index 4d5578b..92aa62a 100644
+--- a/xnu/files/iokit/Kernel/MiniIOMobileFramebuffer.cpp
++++ b/xnu/files/iokit/Kernel/MiniIOMobileFramebuffer.cpp
+@@ -482,8 +482,14 @@ IOMobileFramebuffer::publishModes(void)
+  */
+ #define FLIP_OVL0               0x1400b000ULL           /* mtkloader/mtkdbg.h: OVL0_BASE */
+ #define FLIP_OVL_L0_ADDR        0xf40
+-#define FLIP_LK_FB_BASE         0x787b0000ULL
+-#define FLIP_LK_FB_SIZE         0x1050000ULL
++/*
++ * The Infinix's LK hands over a 17 MB framebuffer region at 0x787b0000; the lake board's LK
++ * uses 0x7d508000 (the loader's log says so: "display: OVL0 L0 addr 0x7d508000"), so both the
++ * base and the size are boot-args here, with the Infinix's values as the default:
++ *   fb_flip=1 fb_flip_base=0x7d508000 fb_flip_size=0x1050000
++ */
++static TUNABLE(uint32_t, gFlipBase, "fb_flip_base", 0x787b0000);
++static TUNABLE(uint32_t, gFlipSize, "fb_flip_size", 0x1050000);
+ extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+ extern "C" vm_offset_t ml_io_map_wcomb(vm_offset_t phys_addr, vm_size_t size);
+ static TUNABLE(uint32_t, gFlipOn, "fb_flip", 0);
+@@ -501,8 +507,8 @@ IOMobileFramebuffer::flipStart(void)
+ 	fOvl = (volatile uint32_t *) ml_io_map(FLIP_OVL0, PAGE_SIZE);
+ 	scanned = fOvl != NULL ? fOvl[FLIP_OVL_L0_ADDR / 4] : 0;
+ 	picture = (picture + PAGE_SIZE - 1) & ~(uint64_t) (PAGE_SIZE - 1);
+-	if (scanned != (uint32_t) vinfo.v_physaddr || scanned < FLIP_LK_FB_BASE ||
+-	    scanned + 2 * picture > FLIP_LK_FB_BASE + FLIP_LK_FB_SIZE) {
++	if (scanned != (uint32_t) vinfo.v_physaddr || scanned < (uint64_t) gFlipBase ||
++	    scanned + 2 * picture > (uint64_t) gFlipBase + (uint64_t) gFlipSize) {
+ 		IOLog("MiniIOMobileFramebuffer: fb_flip: OVL0 reads %#x, the console's framebuffer is at %#llx: "
+ 		    "not flipping\n", scanned, (unsigned long long) vinfo.v_physaddr);
+ 		return;
 diff --git a/xnu/redwood.patch b/xnu/redwood.patch
 index b3a4c36..2c338f7 100644
 --- a/xnu/redwood.patch
