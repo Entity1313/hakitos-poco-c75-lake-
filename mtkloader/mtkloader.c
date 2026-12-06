@@ -3413,6 +3413,18 @@ static void __attribute__((noreturn)) run_xnu(void)
 	ft_alive("right before XNU");
 #endif
 	out("Jumping to XNU...\n");
+	/*
+	 * And clear it once more, after the last line this program draws: every message printed after
+	 * the clear above (the eMMC's, the SPI0 check, this one) sits on the panel, and with fbfit=3
+	 * the picture does not cover the panel's top eight rows -- the 6 December run left "rdar" and
+	 * a version string up there, the tail of "Darwin Kernel Version ...". Nothing of ours is shown
+	 * from here on: iOS paints its own picture over the rest.
+	 */
+	fb_rect(0, 0, PANEL_W, PANEL_H, 0xff000000u);
+	for (uint64_t at = fb_base; at < fb_base + (uint64_t)PANEL_H * fb_pitch; at += 64) {
+		__asm__ volatile("dc cvac, %0" : : "r"(at));
+	}
+	__asm__ volatile("dsb sy");
 	jump_to_kernel(kva_to_pa(entry_va), ba_pa);
 	__builtin_unreachable();
 }
