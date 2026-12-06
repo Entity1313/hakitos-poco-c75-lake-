@@ -2700,6 +2700,24 @@ static int emmc_switch_default(void)
 	return 1;
 }
 
+/*
+ * The same write with value 1: high speed, the timing that allows 52 MHz where default speed stops
+ * at 26. The card's own limit is what decides; the controller follows with the divider.
+ */
+static int
+emmc_switch_highspeed(void)
+{
+	uint32_t arg = (3u << 24) | (185u << 16) | (1u << 8) | 0u;
+
+	if (!emmc_init_cmd(MMC_SWITCH, arg, CMD_RSP_R1B, "CMD6 HS_TIMING=1")) {
+		return 0;
+	}
+	out("eMMC CMD6: HS_TIMING 1 accepted, status ");
+	out_hex(rd32(MSDC0_BASE + SDC_RESP0));
+	out("\n");
+	return 1;
+}
+
 /* CMD6, BUS_WIDTH: 0 = 1 bit, 1 = 4 bits, 2 = 8 bits (EXT_CSD byte 183). The card is told first
  * and the controller follows, the order Linux's mmc_select_bus_width() uses: CMD6 is answered on
  * DAT0 during the command phase, so it does not matter that the other lines are not in use yet,
@@ -2752,7 +2770,14 @@ static int emmc_switch_bus(uint32_t width)
  *     told "8 bits" while the bus is driven one bit cannot be talked to at all.
  */
 static uint32_t emmc_width_now = 1;     /* what the card and SDC_CFG are set to */
-static uint32_t emmc_best_div = 0xff;   /* the divider the ladder proved: 0xff 392 kHz, 4 = 25 MHz */
+static uint32_t emmc_best_div = 0xff;   /* the divider the ladder proved: 0xff 392 kHz, 4 = 25 MHz, 2 = 50 MHz */
+
+/* The divider, in the words the log uses. The parent is 100 MHz: 0xff is 392 kHz, 4 is 25, 2 is 50. */
+static const char *
+emmc_clock_name(uint32_t div)
+{
+	return div == 2 ? "50 MHz" : div == 4 ? "25 MHz" : "392 kHz";
+}
 
 /*
  * One rung: a clean controller, this width and divider, then a real CMD17 as the proof.
@@ -2869,14 +2894,14 @@ static void emmc_ladder(void)
 			out("eMMC: trying ");
 			out_dec(width);
 			out(" bits at ");
-			out(emmc_best_div == 4 ? "25 MHz" : "392 kHz");
+			out(emmc_clock_name(emmc_best_div));
 			out("\n");
 			ok = emmc_rung(width == 4 ? "4 bit" : "8 bit", width, emmc_best_div);
 			if (ok) {
 				out("eMMC: the card reads ");
 				out_dec(width);
 				out("-bit at ");
-				out(emmc_best_div == 4 ? "25 MHz" : "392 kHz");
+				out(emmc_clock_name(emmc_best_div));
 				out("\n");
 				continue;
 			}
@@ -2902,6 +2927,35 @@ static void emmc_ladder(void)
 		if (!emmc_rung("1 bit again", 1, emmc_best_div)) {
 			emmc_best_div = 0xff;
 			(void)emmc_rung("1 bit, 392 kHz again", 1, 0xff);
+		}
+	}
+
+	/*
+	 * Then the faster timing. Default speed tops out at 26 MHz; high speed (HS_TIMING = 1, EXT_CSD
+	 * byte 185) is what allows 52, and 50 is the divider's next step down from 25 (2 instead of 4
+	 * off the 100 MHz parent). The card is told first and the read at the wider bus is the proof;
+	 * if it does not come back whole, both go back to the timing and clock that did.
+	 */
+	if (emmc_width_now == 4 || emmc_width_now == 8) {
+		uint32_t width = emmc_width_now;
+
+		if (emmc_switch_highspeed()) {
+			if (emmc_rung("50 MHz", width, 2)) {
+				emmc_best_div = 2;
+				out("eMMC: the card reads at 50 MHz\n");
+			} else {
+				out("eMMC: 50 MHz did not hold; back to 25 MHz\n");
+				(void)emmc_switch_default();
+				if (!emmc_rung("25 MHz again", width, 4)) {
+					out("eMMC: 25 MHz did not hold either; the card is brought up again\n");
+					(void)emmc_reinit();
+					emmc_width_now = 1;
+					emmc_best_div = 0xff;
+					(void)emmc_rung("1 bit", 1, 0xff);
+				}
+			}
+		} else {
+			out("eMMC: the card did not take HS_TIMING=1; staying at 25 MHz\n");
 		}
 	}
 }
@@ -3015,7 +3069,7 @@ static void emmc_probe(void)
 		out("eMMC: left for XNU at ");
 		out_dec(emmc_width_now);
 		out(" bit, ");
-		out(emmc_best_div == 0xff ? "392 kHz" : emmc_best_div == 4 ? "25 MHz" : "another clock");
+		out(emmc_clock_name(emmc_best_div));
 		out("\n");
 	} else {
 		/* the ladder's state did not survive being re-applied: go back to what is certain */
