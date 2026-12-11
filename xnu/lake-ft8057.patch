@@ -661,7 +661,7 @@ index e1ada24..2598cba 100644
  	redwood_mtkkeys_init();
  	redwood_battery_init();
 diff --git a/xnu/files/bsd/dev/redwood_mali.c b/xnu/files/bsd/dev/redwood_mali.c
-index 5e6a1a5..6892d31 100644
+index 5e6a1a5..cbc922a 100644
 --- a/xnu/files/bsd/dev/redwood_mali.c
 +++ b/xnu/files/bsd/dev/redwood_mali.c
 @@ -1,7 +1,8 @@
@@ -717,87 +717,7 @@ index 5e6a1a5..6892d31 100644
  /* A line from the kernel itself, kept and said again every minute as kern.redwood.say's "!" ones are. */
  void redwood_keep(const char *format, ...) __printflike(1, 2);
  void
-@@ -121,79 +147,6 @@ say_line(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg
- SYSCTL_PROC(_kern_redwood, OID_AUTO, say, CTLTYPE_STRING | CTLFLAG_WR | CTLFLAG_LOCKED | CTLFLAG_ANYBODY, NULL, 0,
-     say_line, "A", "");
- 
--/*
-- * kern.redwood.host_keep: lines for the host that must not be lost with the log's middle. The log the
-- * host gets is a 256 KB head and tail of a run's (mtkloader save_log): the pipeline recipes a two-hour
-- * run built (run 352) were in neither. A line written here goes into this buffer only (the writer says
-- * in the log what it wants said there), and mtkloader puts the buffer into ramoops' pmsg zone when the
-- * kernel comes back, by whatever way it does (its end, a panic, the watchdog), where Android shows it
-- * as /sys/fs/pstore/pmsg-ramoops-0 and tools/xnu-cycle.sh appends it to the log. Lines that do not fit
-- * are counted, not kept.
-- */
--#define HOST_KEEP_SIZE 0xff00          /* the pmsg zone is 64 KB, less its header and mtkloader's first line */
--char redwood_host_keep[HOST_KEEP_SIZE];
--uint32_t redwood_host_keep_len, redwood_host_keep_dropped;
--
--static int
--host_keep_line(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
--{
--	char line[512];
--	size_t length = req->newlen;
--
--	if (req->newptr == USER_ADDR_NULL) {
--		return 0;
--	}
--	if (length > sizeof(line) - 2) {
--		length = sizeof(line) - 2;
--	}
--	if (SYSCTL_IN(req, line, length) != 0) {
--		return EINVAL;
--	}
--	if (length == 0 || line[length - 1] != '\n') {
--		line[length++] = '\n';
--	}
--	line[length] = 0;
--	lck_mtx_lock(&kept_lock);
--	if (redwood_host_keep_len + length <= sizeof(redwood_host_keep)) {
--		memcpy(redwood_host_keep + redwood_host_keep_len, line, length);
--		redwood_host_keep_len += length;
--	} else {
--		redwood_host_keep_dropped++;
--	}
--	lck_mtx_unlock(&kept_lock);
--	return 0;
--}
--SYSCTL_PROC(_kern_redwood, OID_AUTO, host_keep, CTLTYPE_STRING | CTLFLAG_WR | CTLFLAG_LOCKED | CTLFLAG_ANYBODY, NULL, 0,
--    host_keep_line, "A", "a line for the host, kept whole however long the log grows");
--
--/* ... and from the kernel itself: a line said, kept for the end of the log, and kept for the host (a bring-up's results,
-- * which the minute's 96 kept lines lose to the display's in a run of some minutes: CONNSYS's in run 355) */
--void redwood_host_keep_add(const char *format, ...) __printflike(1, 2);
--void
--redwood_host_keep_add(const char *format, ...)
--{
--	char line[200];
--	size_t length;
--	va_list ap;
--
--	va_start(ap, format);
--	vsnprintf(line, sizeof(line) - 1, format, ap);
--	va_end(ap);
--	redwood_keep("%s", line);
--	length = strlen(line);
--	line[length++] = '\n';
--	lck_mtx_lock(&kept_lock);
--	if (redwood_host_keep_len + length <= sizeof(redwood_host_keep)) {
--		memcpy(redwood_host_keep + redwood_host_keep_len, line, length);
--		redwood_host_keep_len += (uint32_t)length;
--	} else {
--		redwood_host_keep_dropped++;
--	}
--	lck_mtx_unlock(&kept_lock);
--}
--SYSCTL_UINT(_kern_redwood, OID_AUTO, host_keep_len, CTLFLAG_RD | CTLFLAG_LOCKED, &redwood_host_keep_len, 0, "");
--SYSCTL_UINT(_kern_redwood, OID_AUTO, host_keep_dropped, CTLFLAG_RD | CTLFLAG_LOCKED, &redwood_host_keep_dropped, 0, "");
--
- static uint32_t gl_said, gl_middle;
- /*
-  * sysctl kern.redwood.bind_cpu=N: the calling thread runs on logical processor N from now on (-1: on
-@@ -624,7 +577,7 @@ wait_job(uint32_t at, uint32_t mask, uint32_t want, uint32_t ms)
+@@ -624,7 +650,7 @@ wait_job(uint32_t at, uint32_t mask, uint32_t want, uint32_t ms)
  		}
  		uint64_t nap;
  
@@ -806,7 +726,7 @@ index 5e6a1a5..6892d31 100644
  		lck_mtx_lock(&mali_wait_lock);
  		(void)lck_mtx_sleep_deadline(&mali_wait_lock, LCK_SLEEP_DEFAULT, (event_t)&mali_wait_event, THREAD_UNINT, nap);
  		lck_mtx_unlock(&mali_wait_lock);
-@@ -794,6 +747,18 @@ redwood_mali_parameter(uint32_t which, uint64_t *value)
+@@ -794,6 +820,18 @@ redwood_mali_parameter(uint32_t which, uint64_t *value)
  	case 40:                                /* AFBC_FEATURES: not on this GPU */
  		*value = 0;
  		return true;
@@ -825,7 +745,7 @@ index 5e6a1a5..6892d31 100644
  	default:
  		if (which >= 22 && which <= 37) {
  			*value = rd(mali, 0x0c0 + (which - 22) * 4);
-@@ -1089,13 +1054,36 @@ redwood_mali_wait(uint64_t seq, uint64_t timeout_ns)
+@@ -1089,13 +1127,36 @@ redwood_mali_wait(uint64_t seq, uint64_t timeout_ns)
  	return done;
  }
  
