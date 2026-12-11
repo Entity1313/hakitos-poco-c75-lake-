@@ -661,7 +661,7 @@ index e1ada24..2598cba 100644
  	redwood_mtkkeys_init();
  	redwood_battery_init();
 diff --git a/xnu/files/bsd/dev/redwood_mali.c b/xnu/files/bsd/dev/redwood_mali.c
-index 5e6a1a5..bbc54e8 100644
+index 5e6a1a5..6892d31 100644
 --- a/xnu/files/bsd/dev/redwood_mali.c
 +++ b/xnu/files/bsd/dev/redwood_mali.c
 @@ -1,7 +1,8 @@
@@ -671,20 +671,11 @@ index 5e6a1a5..bbc54e8 100644
 - * bsd/dev/redwood_adreno.c).
 + * The GPU of the POCO C75 4G / Redmi 14C (lake), a Mali-G52 MC2, brought up from the kernel.
 + * Only with boot-arg mali=1: every address below belongs to this phone (the other phone's GPU is
-+ * an Adreno, bsd/dev/redwood.adreno.c). Ported from the Infinix Hot 20's driver (MT6768, the same
++ * an Adreno, bsd/dev/redwood_adreno.c). Ported from the Infinix Hot 20's driver (MT6768, the same
 + * GPU block).
   *
   * A Bifrost Mali needs no firmware, so bringing it up is power and clocks and nothing else, in the
   * order MediaTek's own kernel uses -- the same sequence the loader's GPU probe proved on the phone
-@@ -25,7 +26,7 @@
- #include <libkern/libkern.h>
- #include <mach/mach_types.h>
- #include <pexpert/pexpert.h>
--#include <sys/redwood_input.h>
-+#include <sys/redwood.input.h>
- #include <sys/sysctl.h>
- #include <stdarg.h>
- #include <sys/systm.h>
 @@ -36,7 +37,7 @@ extern uint64_t kvtophys(vm_offset_t va);
  extern void FlushPoC_DcacheRegion(vm_offset_t va, size_t length);
  extern vm_offset_t phystokv(uint64_t pa);
@@ -922,7 +913,7 @@ index 4d5578b..92aa62a 100644
  		    "not flipping\n", scanned, (unsigned long long) vinfo.v_physaddr);
  		return;
 diff --git a/xnu/files/iokit/Kernel/RedwoodMali.cpp b/xnu/files/iokit/Kernel/RedwoodMali.cpp
-index f4c2b7c..ebf41bf 100644
+index f4c2b7c..16f79df 100644
 --- a/xnu/files/iokit/Kernel/RedwoodMali.cpp
 +++ b/xnu/files/iokit/Kernel/RedwoodMali.cpp
 @@ -1,10 +1,11 @@
@@ -931,8 +922,7 @@ index f4c2b7c..ebf41bf 100644
 + * RedwoodMali: this phone's Mali-G52 for programs to draw with (the A32's and the Infinix's,
 + * ported here: the same GPU block on a MediaTek MT6768-family SoC).
   *
-- * bsd/dev/redwood_mali.c brings the GPU up (boot-arg mali=1) and, once a job has run through its
-+ * bsd/dev/redwood.mali.c brings the GPU up (boot-arg mali=1) and, once a job has run through its
+  * bsd/dev/redwood_mali.c brings the GPU up (boot-arg mali=1) and, once a job has run through its
   * page tables, starts this service. A program that opens it speaks the interface of Linux's
   * panfrost DRM driver, the one Mesa's panfrost knows: every request is a call of the user client
 - * with the request's number as the selector and its structure passed in and back -- as RedwoodGPU
