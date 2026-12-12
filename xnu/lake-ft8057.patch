@@ -833,7 +833,7 @@ index 4d5578b..92aa62a 100644
  		    "not flipping\n", scanned, (unsigned long long) vinfo.v_physaddr);
  		return;
 diff --git a/xnu/files/iokit/Kernel/RedwoodMali.cpp b/xnu/files/iokit/Kernel/RedwoodMali.cpp
-index f4c2b7c..16f79df 100644
+index f4c2b7c..e90fc77 100644
 --- a/xnu/files/iokit/Kernel/RedwoodMali.cpp
 +++ b/xnu/files/iokit/Kernel/RedwoodMali.cpp
 @@ -1,10 +1,11 @@
@@ -989,8 +989,9 @@ index f4c2b7c..16f79df 100644
  	uint32_t                fSubmits, fFailed, fRequests;
  
  	struct mali_buffer * buffer(uint32_t handle);
+-	void freeBuffer(struct mali_buffer * b);
 +	uint64_t * syncobj(uint32_t handle);
- 	void freeBuffer(struct mali_buffer * b);
++	void freeBuffer(struct mali_buffer * b, bool waited = false);
  	IOReturn createBO(struct drm_panfrost_create_bo * request);
  	struct mali_buffer * newBuffer(IOMemoryDescriptor * memory, uint64_t from, uint64_t size, uint32_t * handle);
  	IOReturn surfaceBuffer(struct redwood_surface * request);
@@ -1024,7 +1025,25 @@ index f4c2b7c..16f79df 100644
  }
  
  struct mali_buffer *
-@@ -410,6 +496,208 @@ RedwoodMaliUserClient::surfaceBuffer(struct redwood_surface * request)
+@@ -252,10 +338,14 @@ RedwoodMaliUserClient::buffer(uint32_t handle)
+ 
+ /* With the lock held. No job can still be using it: every job has finished before its call returned. */
+ void
+-RedwoodMaliUserClient::freeBuffer(struct mali_buffer * b)
++RedwoodMaliUserClient::freeBuffer(struct mali_buffer * b, bool waited)
+ {
+-	/* not while a job queued or running may still use it (jobs are run in a queue now) */
+-	if (b->last_seq != 0) {
++	/* not while a job queued or running may still use it (jobs are run in a queue now); with
++	 * `waited` the caller has already waited once for the client's last chain, and one wait per
++	 * buffer was 2 s each -- an application with 833 buffers took minutes to close, which the
++	 * system sees as "failed to terminate gracefully after 5.0s" (0x8badf00d; MobileTimer, 12
++	 * December). */
++	if (!waited && b->last_seq != 0) {
+ 		(void)redwood_mali_wait(b->last_seq, 2ull * NSEC_PER_SEC);
+ 	}
+ 	redwood_mali_unmap(b->address, b->size);
+@@ -410,13 +500,217 @@ RedwoodMaliUserClient::surfaceBuffer(struct redwood_surface * request)
  	return kIOReturnSuccess;
  }
  
@@ -1233,7 +1252,17 @@ index f4c2b7c..16f79df 100644
  IOReturn
  RedwoodMaliUserClient::clientClose(void)
  {
-@@ -434,6 +722,10 @@ RedwoodMaliUserClient::free(void)
++	/* one wait for everything this client submitted, not one per buffer */
++	(void)redwood_mali_wait(redwood_mali_last(), 250ull * NSEC_PER_MSEC);
+ 	IOLockLock(gMaliLock);
+ 	for (uint32_t i = 0; fBuffers != NULL && i < MALI_BUFFERS; i++) {
+ 		if (fBuffers[i].memory != NULL) {
+-			freeBuffer(&fBuffers[i]);
++			freeBuffer(&fBuffers[i], true);
+ 		}
+ 	}
+ 	IOLockUnlock(gMaliLock);
+@@ -434,6 +728,10 @@ RedwoodMaliUserClient::free(void)
  		IODelete(fBuffers, struct mali_buffer, MALI_BUFFERS);
  		fBuffers = NULL;
  	}
@@ -1244,7 +1273,7 @@ index f4c2b7c..16f79df 100644
  	IOUserClient::free();
  }
  
-@@ -448,7 +740,13 @@ RedwoodMaliUserClient::clientMemoryForType(UInt32 type, IOOptionBits * options,
+@@ -448,7 +746,13 @@ RedwoodMaliUserClient::clientMemoryForType(UInt32 type, IOOptionBits * options,
  	if (b != NULL) {
  		b->memory->retain();
  		*memory = b->memory;
@@ -1259,7 +1288,7 @@ index f4c2b7c..16f79df 100644
  		ret = kIOReturnSuccess;
  	}
  	IOLockUnlock(gMaliLock);
-@@ -462,19 +760,26 @@ RedwoodMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArgumen
+@@ -462,19 +766,26 @@ RedwoodMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArgumen
  	union {
  		struct drm_gem_close close;
  		struct drm_panfrost_submit submit;
@@ -1287,7 +1316,7 @@ index f4c2b7c..16f79df 100644
  	IOReturn ret = kIOReturnSuccess;
  
  	if (args->structureInput == NULL || size > sizeof(r) || fBuffers == NULL) {
-@@ -486,27 +791,32 @@ RedwoodMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArgumen
+@@ -486,27 +797,32 @@ RedwoodMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArgumen
  	bzero(&r, sizeof(r));
  	memcpy(&r, args->structureInput, size);
  
@@ -1340,7 +1369,7 @@ index f4c2b7c..16f79df 100644
  	}
  	IOLockLock(gMaliLock);
  	if (fRequests++ < 32) {                 /* the first ones a client makes, for following it from the log */
-@@ -530,61 +840,63 @@ RedwoodMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArgumen
+@@ -530,61 +846,63 @@ RedwoodMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArgumen
  		ret = b != NULL ? kIOReturnSuccess : kIOReturnNotFound;
  		r.offset.offset = b != NULL ? b->address : 0;
  		break;
@@ -1450,7 +1479,7 @@ index f4c2b7c..16f79df 100644
  	case kRedwoodShow: {
  		struct redwood_show * show = (struct redwood_show *) &r;
  		uint64_t bytes = (uint64_t) show->rowBytes * show->height;
-@@ -604,20 +916,6 @@ RedwoodMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArgumen
+@@ -604,20 +922,6 @@ RedwoodMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArgumen
  		IOFreeData(pixels, bytes);
  		break;
  	}
@@ -1471,7 +1500,7 @@ index f4c2b7c..16f79df 100644
  	default:
  		IOLog("RedwoodMali: request %#x (%zu bytes) is not known here\n", selector, size);
  		ret = kIOReturnUnsupported;
-@@ -625,6 +923,7 @@ RedwoodMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArgumen
+@@ -625,6 +929,7 @@ RedwoodMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArgumen
  	}
  	IOLockUnlock(gMaliLock);
  
@@ -1480,7 +1509,7 @@ index f4c2b7c..16f79df 100644
  		memcpy(args->structureOutput, &r, size);
  		args->structureOutputSize = (uint32_t) size;
 diff --git a/xnu/redwood.patch b/xnu/redwood.patch
-index b3a4c36..2c338f7 100644
+index b3a4c36..b942e4a 100644
 --- a/xnu/redwood.patch
 +++ b/xnu/redwood.patch
 @@ -65,7 +65,7 @@ diff --git a/bsd/conf/files b/bsd/conf/files
@@ -1500,3 +1529,29 @@ index b3a4c36..2c338f7 100644
  +bsd/dev/redwood_mtkkeys.c	standard
  +bsd/dev/redwood_mali.c	standard
  +bsd/dev/redwood_connsys.c	standard
+@@ -3501,3 +3502,25 @@ index 3ebc295117a3..de101eafc83b 100755
+  def find_non_ascii(s):
+      for c in s:
+          if ord(c) >= 0x80: return True
++diff --git a/osfmk/kern/task_policy.c b/osfmk/kern/task_policy.c
++index 461c0d9..0b77ed0 100644
++--- a/osfmk/kern/task_policy.c
+++++ b/osfmk/kern/task_policy.c
++@@ -2864,8 +2864,15 @@ task_set_cpuusage(task_t task, uint8_t percentage, uint64_t interval, uint64_t d
++ 				}
++ #endif
++ 
++-				printf("process %s[%d] denied attempt to escape CPU monitor"
++-				    " (missing required entitlement).\n", procname, pid);
+++				/*
+++				 * Silent here: a port whose processes carry no entitlement asks for the
+++				 * limit on every launch, and a line each time buried the log (12
+++				 * December, lsd asked on every LaunchServices call). The value is still
+++				 * clamped below, which is what the check is for; the caller is still
+++				 * told (EINVAL) where it matters.
+++				 */
+++				(void) pid;
+++				(void) procname;
++ 			}
++ 
++ 			/* configure the limit values */
