@@ -100,3 +100,43 @@ Boot-args: `mali=1 gl=1 metal=1`.
 * Apple's framework work in `redwoodmetal.m` needs the `.metallib` path
   (`/System/Library/CoreImage/...`) for the first dispatch test; the A32's first kernel was
   `MetalFaceMask_InitMinMax`.
+
+## 13 December: what was built, and where it stopped
+
+Done, in the tree at `/home/semion/hakios-xnu-kernel`:
+
+* `tools/mesa/air-panfrost.patch` replaced with the y2sios one (the old one declared `air_run`
+  only); `tools/mk-mesa.sh` now builds `libredwoodair.dylib` too when `AIR=1`
+  (`A=1` build: 7,639,496 bytes, 42 `rwa_*` functions). It lives in
+  `xnu-deps/build/mesa/out/` and is copied into `userland` by the build.
+* `userland/src/`: `redwoodmetal.m` (402 KB), `redwooddrawable.m`, `redwood_drawable.h`, `m2m.h`,
+  `metal_props.c`, `metal_drv_test.m`, `metal_plugin.plist`, `say_run.c` (from the A32's
+  `tools/say_run.c`, writing to `kern.redwood.say` with `kern.hakios.say` as the fallback).
+* `userland/build.sh`: a `MALI_METAL=1` block compiles `libredwoodmetal.dylib`, the
+  `RedwoodMetal` bundle, `metal_props`, `metal_drv_test`, `say_run`; the small image gets
+  `libredwoodmetal.dylib`, `libredwoodair.dylib`, `bin/metal_props`, `bin/metal_drv_test`,
+  `lib/RedwoodMetal.bundle/{RedwoodMetal,Info.plist}`; the system image gets
+  `System/Library/Extensions/RedwoodMetal.bundle -> /redwood/lib/RedwoodMetal.bundle` through a
+  manifest line (`120777 0 0 <path> <target>`), which mkapfs makes from the manifest alone.
+* `userland/rc.jobs.metal`: the probe -- `metal_props show`, `on`, `metal_drv_test`, `off`.
+* The image was built with `MALI_METAL=1 GL=1 RC_JOBS=rc.jobs.metal` (system 3.48 GB, root 4 MB)
+  and flashed (`xnusys` + `boot_a`), and the kernel says
+  `IOAcceleratorES: metal=1: this service takes MetalPluginName and MetalPluginClassName from
+  user space`. In the image: `/redwood/bin/metal_props`, `/redwood/lib/RedwoodMetal.bundle/{
+  RedwoodMetal,Info.plist}`, `/redwood/lib/libredwoodmetal.dylib`, `/redwood/lib/libredwoodair.dylib`.
+
+**It stopped here**: the probe printed nothing, and by the older runs' logs it never has -- the
+`com.hakios.demo` job (the one that runs `rc.jobs`) has produced no output in any run, `cpu_test`
+included. So before Metal can be measured, two things must be told apart:
+
+1. does the job run at all? Put `/bin/echo HAKIOS-JOB-RAN > /dev/console` as the first line of
+   `rc.jobs` and look at the screen (console writes are not in the kernel log), or replace it with
+   a tool that writes to `kern.redwood.say` directly;
+2. if it runs, does `say_run` reach the kernel log? `sysctl kern.redwood.say` from the job is the
+   check.
+
+Only then does `metal_props on` mean anything, and the next things to look for are the A32's lines:
+`IOAcceleratorES: MetalPluginName = RedwoodMetal, set by metal_props`,
+`Metal would open /System/Library/Extensions/RedwoodMetal.bundle: it is there`,
+`drvtest: sweep: MTLCreateSystemDefaultDevice() = RedwoodMetalDevice`,
+`m2m-nodev: I DEV the compiler library Mali-G52 r1 (Panfrost)`.
