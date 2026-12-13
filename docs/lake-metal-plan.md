@@ -173,3 +173,35 @@ The next things to try, in order:
 4. The plist itself is worth one look: `ProcessType Interactive` with `AbandonProcessGroup` is
    what the older trees used and what works on the A32; if `launchctl print` shows it, this is not
    the plist.
+
+## 13 December, last try: from init, and why that is silent too
+
+`init` (process 1) runs `/redwood/etc/rc` before it becomes launchd, and that file is the natural
+place to put the probe ("the accelerator service is the kernel's, so Metal can be asked before any
+daemon exists" -- the A32 measured it that way first). Two lines were added there:
+
+```
+/redwood/bin/say_run /redwood/bin/metal_props show
+/redwood/bin/say_run /redwood/bin/metal_props on
+/redwood/bin/say_run /redwood/bin/metal_drv_test
+```
+
+Nothing came out. The reason is the one thing `init` cannot give them: **the dyld shared cache is
+not in place yet at that point** (init is static -- `libmini/mini.c` -- and the system's dyld cache
+is what every dynamic program of the image needs). A dynamically linked `say_run` started before
+launchd cannot even begin, and its loader's complaint goes to the console, not to the kernel log.
+
+So all three roads tried on 13 December are silent for their own reason:
+
+* `com.hakios.demo` from launchd: the plist is in the image and in a directory launchd reads, and
+  launchd never names it in the log. The binaries are **unsigned** (`ldid` is not installed on this
+  machine, so `build.sh`'s signing steps are skipped), and that is the next thing to rule out.
+* the same from `init`: no dyld cache yet (above).
+* the kernel log itself (`sysctl kern.redwood.say` from a *static* helper) would answer both
+  questions at once: a static tool that writes one line to `kern.redwood.say` proves that the job
+  and the log road work, without dyld. **That is the smallest next step**, and it can be built from
+  `libmini` the way `init` is.
+
+Then, in order: install `ldid` and sign what the job runs; if the job still does not start, take
+road 3 -- the SpringBoard injection, which is known to load (it is how `libhakios.sb.dylib` gets
+into SpringBoard) and which can run the probe on a Darwin notification of ours.
