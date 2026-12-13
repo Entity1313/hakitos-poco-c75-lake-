@@ -1,0 +1,102 @@
+# Metal on lake: what it needs, and where to start (13 December)
+
+Metal is the layer this port does not have yet, and it is the answer to the question "why do most
+applications show a black screen or hang". CoreAnimation draws with Mesa's panfrost through OpenGL
+ES (`gl=1`, 26-54 fps on 12 December), and the applications that hang are the ones whose first
+scene asks for a Metal device: `MobileTimer` (Clock), `Preferences`, `MobileSMS` are killed by
+runningboardd after 5 s with `0x8badf00d` -- "failed to terminate gracefully", a hang, not a crash.
+Settings and a few others draw, because they go through the GL/compositor path.
+
+## What the A32 port learned (docs/metal-a32.md of hakios-a32)
+
+Metal on a Mali needs four things, and the hard one is public:
+
+1. **The kernel's service says what plug-in to use.** `IOAcceleratorES::setProperties` sets
+   `MetalPluginName` and `MetalPluginClassName` on the framebuffer service, gated on boot-arg
+   `metal=1`; Metal reads them, opens `/System/Library/Extensions/<name>.bundle` and takes the
+   class from it. The A32 calls this "the only thing that kept Metal from finding the driver".
+2. **The Mali Metal runtime** -- `userland/src/redwoodmetal.m` of the public `y2sios` port
+   (402 KB; `RedwoodMetalDevice`, command queue/buffer/encoders, textures, pipelines), built as
+   `libredwoodmetal.dylib` + `RedwoodMetal.bundle`.
+3. **The AIR compiler** -- `libredwoodair.dylib` (9.3 MB), from Mesa built with
+   `tools/mk-mesa.sh AIR=1 DRIVERS=softpipe,panfrost`: AIR bitcode to NIR to panfrost's Bifrost
+   compiler, so `.metallib` from the system can be compiled for Mali.
+4. **A bind of that bundle into `/System/Library/Extensions`** (a union bind: Apple's
+   `AGXMetalA11` and `AppleMetalGLRenderer` must stay visible), and it must happen in the
+   `emmc_root=1` path too -- the A32 first built it only in `flash_root()` and Metal found nothing.
+
+Boot-args: `mali=1 gl=1 metal=1`.
+
+## What lake already has
+
+* `kernel/iokit/Kernel/MiniIOMobileFramebuffer.cpp` (in the overlay patch): `setProperties` with
+  `MetalPluginName`/`MetalPluginClassName`, gated on `metal=1`. Present.
+* `kernel/iokit/Kernel/RedwoodMali.cpp` and `bsd/dev/redwood_mali.c`: the A32's panfrost client
+  (DRM syncobjs, `submit_ex` with `out_sync`, `SetLabelBO`) and its driver additions
+  (`redwood_mali_done/last/to_memory`, four `GET_PARAM`s), ported on 11 December. The kernel side
+  is therefore done as far as the A32's document describes it.
+* User land: `GL=1` image builds in `hakios-xnu-kernel/userland` (with our Mesa from
+  `hakios-mtk/xnu-deps/build/mesa/out` copied in, `built-from` set to that tree's patch hash),
+  and `libhakios.gl.dylib` + `libhakios.sb.dylib` work. `hakios-metal/` in that tree is the
+  **Adreno** driver (PM4/A6xx) and is not usable for Mali.
+* Boot-args in use: `cpus=6 (only 3 of 6 came up), touchscreen=3 mali=1 mtk_cpufreq=3 scp_step=7
+  mali_mhz=800 bind_cpu=1 gl=1 fbscale=2 fbfit=3 fb_threads=4 fb_filter=0 fb_beat=0
+  touch_poll_us=2000 fb_flip=1 fb_flip_base=0x7d508000 fb_flip_size=0x1050000 metal=1
+  metal_plugin=1`. `metal=1` does nothing yet: there is no plug-in in the image.
+
+## The steps, in order
+
+1. **Mesa with AIR** (local, ~15 min):
+   ```sh
+   cd ~/hakios-mtk
+   export PATH=/tmp/opencode/hosttools/usr/bin:$PATH \
+          PYTHONPATH=/tmp/opencode/hosttools/usr/lib/python3/dist-packages \
+          BISON_PKGDATADIR=/tmp/opencode/hosttools/usr/share/bison M4=/tmp/opencode/hosttools/usr/bin/m4
+   AIR=1 DRIVERS="softpipe,panfrost" ./tools/mk-mesa.sh
+   ls xnu-deps/build/mesa/out/air_run        # the AIR frontend ran
+   ```
+   (meson/ninja/bison/flex/m4 may have to be fetched into `/tmp/opencode/hosttools` again with
+   `apt-get download`; the venv at `xnu-deps/build/mesa/venv` must exist with
+   `--system-site-packages --without-pip`.)
+
+2. **The Mali Metal runtime**: fetch `userland/src/redwoodmetal.m` from
+   `github.com/stormtroopxyz/y2sios` (branch `main`), put it in
+   `hakios-xnu-kernel/userland/src/`, and give `userland/build.sh` its `METAL=1` path the way the
+   A32's tree does it (`lib/libredwoodair.dylib`, `lib/libredwoodmetal.dylib`,
+   `lib/RedwoodMetal.bundle`, `bin/metal_props`, `bin/metal_drv_test`). Compare with
+   `hakios-a32/userland/build.sh`'s `METAL` block and with `docs/metal-a32.md` "What was built".
+
+3. **The bind** in `userland/src/init.c`: `/Extensions/RedwoodMetal.bundle` at
+   `/redwood/lib/RedwoodMetal.bundle`, union-bound over `/System/Library/Extensions`, in the
+   `emmc_root=1` path as well (the A32's mistake was to do it only in `flash_root()`).
+
+4. **A probe run**, `metal=1`: `bin/metal_props` should set `MetalPluginName = RedwoodMetal` and
+   `MetalPluginClassName = RedwoodMetalDevice`, `bin/metal_drv_test` should sweep the classes and
+   print `MTLCreateSystemDefaultDevice() = RedwoodMetalDevice`. Their log is the template:
+
+   ```
+   IOAcceleratorES: MetalPluginName = RedwoodMetal, set by metal_props
+   metal_props: Metal would open /System/Library/Extensions/RedwoodMetal.bundle: it is there
+   drvtest: sweep: MTLCreateSystemDefaultDevice() = RedwoodMetalDevice
+   RedwoodMali: request 0xbf, 8 bytes      (SYNCOBJ_CREATE)
+   m2m-nodev: I DEV the compiler library Mali-G52 r1 (Panfrost)
+   ```
+
+5. **Then the applications**: with a Metal device present, Clock and the rest should stop
+   hanging; if they still do, the next suspect is the app's own scene setup and not the driver.
+
+## Traps already paid for
+
+* The A32's `say_run` exists because a job's output ends at `/dev/console` and is lost: it runs a
+  program with its output on a pipe and sends every line to `kern.<port>.say` (our kernel's is
+  `kern.redwood.say`).
+* `metal=1` alone does nothing without the bundle and the bind; `metal_plugin=1` is not a boot-arg
+  the kernel reads.
+* `cpus=6` on 13 December gave `GenericARMPE: 3 of 6 processors are running`; keep `cpus=4` until
+  the core bring-up is understood, and do not combine it with a Metal test (one change at a time).
+* The loader's window is 256 KB (`CHAIN_OFFSET 0x40000`): a static buffer bigger than ~190 KB in
+  `mtkloader` overruns the Android Image at `0x400c0000` and the phone bootloops (13 December).
+  The log's middle now goes to pmsg instead (160 KB, after `host_keep`).
+* Apple's framework work in `redwoodmetal.m` needs the `.metallib` path
+  (`/System/Library/CoreImage/...`) for the first dispatch test; the A32's first kernel was
+  `MetalFaceMask_InitMinMax`.
