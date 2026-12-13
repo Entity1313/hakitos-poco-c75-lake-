@@ -205,3 +205,39 @@ So all three roads tried on 13 December are silent for their own reason:
 Then, in order: install `ldid` and sign what the job runs; if the job still does not start, take
 road 3 -- the SpringBoard injection, which is known to load (it is how `libhakios.sb.dylib` gets
 into SpringBoard) and which can run the probe on a Darwin notification of ours.
+
+## 13 December, night: Metal is found
+
+The road that worked is the third one -- the SpringBoard injection. `libhakios.sb.dylib` is loaded
+into SpringBoard on every boot (it is how the status bar's visual provider is replaced), and a
+constructor in it, gated on boot-arg `metal=1`, waits twenty seconds and then runs the probe
+through `say_run` in a thread of its own. `init` was the missing piece in all the earlier
+attempts: the image had been built with the *compiled* `init`, the one that fails "create the
+directories of the data volume", and with it no injection happens at all (no `hakios-gl` lines, no
+GPU client). `prebuilt/userland/init` is the one that works, and with it back in the image:
+
+```
+metal_props: set MetalPluginName=RedwoodMetal, MetalPluginClassName=RedwoodMetalDevice
+metal_props: Metal would open /System/Library/Extensions/RedwoodMetal.bundle: it is there
+m2m-nodev: I DEV the compiler library Mali-G52 r1 (Panfrost)
+drvtest: before anything, MTLCreateSystemDefaultDevice() = RedwoodMetalDevice
+drvtest: sweep: of 420 methods RedwoodMetalDevice requires, 0 are unanswered and 0 are answered
+         by an abstract stub of Apple's
+```
+
+So all four pieces of the A32's document are now in place on lake: the kernel's `setProperties`
+under `metal=1`, the y2sios runtime, the AIR compiler (`libredwoodair`, "the compiler library
+Mali-G52 r1 (Panfrost)") and the bundle under `/System/Library/Extensions`.
+
+## What is measured next
+
+The same constructor asks SpringBoard to open Clock (`com.apple.mobiletimer` through
+`LSApplicationWorkspace`) and fifteen seconds later looks for its process in `KERN_PROC`:
+
+```
+metalprobe: com.apple.mobiletimer asked for through LSApplicationWorkspace
+metalprobe: MobileTimer is alive, pid N (15 s after the launch)      -- or "did not start"
+```
+
+That answers the 12 December question -- black screens because the applications hung waiting for a
+Metal device -- without anyone having to touch the phone.
