@@ -140,3 +140,36 @@ Only then does `metal_props on` mean anything, and the next things to look for a
 `Metal would open /System/Library/Extensions/RedwoodMetal.bundle: it is there`,
 `drvtest: sweep: MTLCreateSystemDefaultDevice() = RedwoodMetalDevice`,
 `m2m-nodev: I DEV the compiler library Mali-G52 r1 (Panfrost)`.
+
+## 13 December, later: the symlink is in the image, the job still does not run
+
+`tools/apfs/apfs.py stat system.apfs /System/Library/LaunchDaemons` on the built image:
+
+```
+mode 120777 (rwxrwxrwx)  size 22  symlink -> /redwood/LaunchDaemons
+```
+
+so the link the port means is really there (it comes from a manifest line, because the staging
+tree's link was being replaced by Apple's 491-entry directory), and `/redwood/LaunchDaemons` holds
+both Apple's plists (`com.apple.notifyd.plist` shows in init's listing) and
+`com.hakios.demo.plist`. SpringBoard, backboardd and the rest of Apple's jobs do start, so launchd
+reads that directory. Yet nothing in a run mentions `com.hakios.demo`, and neither marker of
+`rc.jobs` (`HAKIOS-JOB-RAN-ON-SCREEN` on the console, `HAKIOS-JOB-RAN-IN-LOG` through
+`sysctl kern.redwood.say`) appears in the log.
+
+The next things to try, in order:
+
+1. **Ask launchd about it.** From `init`, before it execs anything else, a line
+   `/bin/launchctl print system/com.hakios.demo > /dev/console` (or `launchctl list | grep hakios`)
+   says whether the job is known at all: unknown = the plist is skipped, known-but-idle = it is
+   refused at start.
+2. **Start it from `init` instead of launchd**: `init` already takes a file of commands; run
+   `/redwood/bin/metal_props on` and `/redwood/bin/metal_drv_test` from `src/init.c` directly (a
+   `fork`/`exec` of the probe after `mount_writable`), which takes launchd out of the picture for
+   the measurement.
+3. **Or from the SpringBoard injection** (`libhakios.sb.dylib`, which is in the image and does
+   load): a Darwin notification of ours (`com.redwood.metal`) that runs the probe, the same road
+   `rwtouch notify` already uses.
+4. The plist itself is worth one look: `ProcessType Interactive` with `AbandonProcessGroup` is
+   what the older trees used and what works on the A32; if `launchctl print` shows it, this is not
+   the plist.
